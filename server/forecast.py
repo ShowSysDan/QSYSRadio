@@ -105,6 +105,10 @@ def forecast(cur, station, state, age_s, n=10):
     out, played = [], {live.get('key')}
     history = [live.get('artist')] if live.get('artist') else []
     since_bumper, since_ad = int(_num(state.get('tracks_since_bumper'))), int(_num(state.get('tracks_since_ad')))
+    lo, hi = int(s['bumper_every_n_tracks']), int(s['bumper_every_max_tracks'])
+    hi = hi if lo > 0 and hi > lo else lo
+    gap = int(_num(state.get('bumper_every'), lo))     # the count the Core drew for this gap; after it, the range's middle
+    gap = gap if lo <= gap <= hi else lo
     queue = [q for q in state.get('queue') or [] if isinstance(q, dict) and q.get('key') in lib]
     taken_slots = set()
     pool = sorted((r for r in lib.values() if r['kind'] == 'music'),
@@ -153,7 +157,7 @@ def forecast(cur, station, state, age_s, n=10):
                 taken_idents.add(id_m)
                 due_now = t - timedelta(minutes=(t - hour_start).total_seconds() / 60 - id_m) <= now
                 spots.insert(0, ('imaging', ids['due'] if due_now else None, 'ident'))
-            elif bumper_req and not out or (s['bumper_every_n_tracks'] > 0 and since_bumper >= s['bumper_every_n_tracks']
+            elif bumper_req and not out or (gap > 0 and since_bumper >= gap
                                             and not breaks.held(hold.get('bumpers'), t)):
                 spots.append(('imaging', (state.get('next_bumper') or {}).get('key') if bumper_req and not out else None,
                               'bumper'))
@@ -168,7 +172,7 @@ def forecast(cur, station, state, age_s, n=10):
                 if kind == 'ad':
                     since_ad = 0
                 else:
-                    since_bumper = 0
+                    since_bumper, gap = 0, (lo + hi) // 2
             ad_req = bumper_req = False
         in_break = False
         if len(out) >= n:

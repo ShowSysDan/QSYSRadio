@@ -2,7 +2,7 @@
 -- background-music zone), its file analysis players and file fingerprints. Docs: README.md.
 -- Station settings are edited on the server's web page and pushed here; SETTINGS below are only the
 -- fallback until the server has been reached once.
-RADIO_VERSION = "2.5.0"
+RADIO_VERSION = "2.6.0"
 
 CFG = {
   SERVER_URL = "",     -- e.g. "http://10.0.0.20:5410"; "" = run standalone
@@ -26,7 +26,7 @@ SETTINGS = {
   silence_threshold_dbfs = -50, silence_hold_s = 2, end_guard_s = 20, lead_skip_max_s = 3, lead_skip_keep_s = 0.3,
   fade_out_drop_db = 20, fade_out_early_s = 2,
   level_target_db = 0, level_raise_max_db = 6, level_cut_max_db = 20, level_peak_max_db = 18,
-  bumper_every_n_tracks = 4, bumper_tail_s = 1, artist_separation = 2, dead_air_s = 1.5,
+  bumper_every_n_tracks = 4, bumper_every_max_tracks = 0, bumper_tail_s = 1, artist_separation = 2, dead_air_s = 1.5,
 }
 
 -- internals (not settings)
@@ -414,6 +414,7 @@ function Station.new(cfg, prev, saved)
     state = "idle",          -- idle | playing | crossfading | bumper | ad | off | fault
     automation = false, live = nil, other = nil, spotDeck = nil, freeDeck = nil,
     tracksSinceBumper = 0, tracksSinceAd = 0,   -- songs started since the last bumper / ad
+    gap = 0, gapLo = nil, gapHi = nil,   -- songs from the last bumper to the next, drawn from the range it was drawn for
     history = {}, bag = {}, lastBumper = nil, lastAds = {},
     skipRequested = false, bumperRequested = false, adRequested = false, idleSince = nil,
     queue = {},              -- operator "play next" list (music), consulted before the bag
@@ -696,16 +697,26 @@ end
 -- then a bumper (if due, no ID and bumpers not held)
 function Station:planBreak()
   if self.single then return nil end
-  local plan, S = self.adPlan or {}, self.settings
+  local plan = self.adPlan or {}
   local spots, ident = self:adBreak() or {}, self.lib.byKey[plan.ident or ""]
   if ident and ident.kind == "imaging" then
     table.insert(spots, 1, ident)
     plan.ident, self.adsRev = nil, ""
   elseif self.bumperRequested or (not plan.no_bumpers and
-     S.bumper_every_n_tracks > 0 and self.tracksSinceBumper >= S.bumper_every_n_tracks) then
+     self:bumperGap() > 0 and self.tracksSinceBumper >= self.gap) then
     spots[#spots + 1] = self:pickBumper()
   end
   return #spots > 0 and spots or nil
+end
+
+-- songs between bumpers: bumper_every_n_tracks, or a random count up to bumper_every_max_tracks when that is
+-- higher, drawn again after each bumper and when the range changes
+function Station:bumperGap()
+  local lo, hi = math.floor(self.settings.bumper_every_n_tracks), math.floor(self.settings.bumper_every_max_tracks)
+  if lo ~= self.gapLo or hi ~= self.gapHi then
+    self.gapLo, self.gapHi, self.gap = lo, hi, (lo > 0 and hi > lo) and math.random(lo, hi) or lo
+  end
+  return self.gap
 end
 
 -- requests only make sense while running: never carry them across a stop
@@ -783,7 +794,7 @@ function Station:startTrack(deck, track, opts, attempt)
         trim = d.trim ~= 0 and d.trim or nil })
     else
       self.spotDeck, self.state = d, (track.kind == "ad" and "ad" or "bumper")
-      if track.kind == "ad" then self.tracksSinceAd = 0 else self.tracksSinceBumper = 0 end
+      if track.kind == "ad" then self.tracksSinceAd = 0 else self.tracksSinceBumper, self.gapLo = 0, nil end
       emit(self, KINDS[track.kind].event .. "_start", { deck = d.id, file = track.name, dir = track.dir, artist = track.artist,
         title = track.title, duration = round(d.duration or 0, 1), trim = d.trim ~= 0 and d.trim or nil })
     end
@@ -1490,7 +1501,7 @@ function Station:snapshot(t)
     automation = self.automation, state = self.state, stop_after = self.stopAfter,
     decks = { A = deck(decks[1]), B = decks[2] and deck(decks[2]) }, players = #decks, next_up = nextUp, queue = queue,
     next_bumper = trackInfo(self.nextBumper), bumper_requested = self.bumperRequested,
-    tracks_since_bumper = self.tracksSinceBumper, bumper_every = S.bumper_every_n_tracks,
+    tracks_since_bumper = self.tracksSinceBumper, bumper_every = self:bumperGap(),
     next_ad = trackInfo(self.nextAd), ad_requested = self.adRequested, tracks_since_ad = self.tracksSinceAd,
     ad_every = S.ad_every_n_tracks, ads_due = self.adPlan and #self.adPlan.due or 0,
     library = { music = #lib.music, imaging = #lib.imaging, ad = #lib.ad },

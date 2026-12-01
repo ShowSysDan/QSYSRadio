@@ -5,6 +5,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/). Every change
 ships as its own version: the top section always matches `VERSION`.
 
+## [2.6.0] - 2026-12-01
+
+### Added
+- **Bumpers every N to M songs.** New setting *Bumper every N songs, at
+  most* (`bumper_every_max_tracks`, Bumpers & advertisements; default 0 =
+  off): with *Bumper every N songs* at 3 and this at 6, a bumper comes after
+  3 to 6 songs, a new random count drawn after each bumper (and whenever
+  either setting changes). 0, or no more than *Bumper every N songs*, keeps
+  the old fixed count. The Core reports the count it drew as `bumper_every`,
+  so the Dashboard's bumper countdown and Coming up show the real next
+  bumper; later bumpers in Coming up are placed at the middle of the range.
+  Station IDs keep their clock schedule.
+
+Redeploy both: paste radio.lua on the Core (a Core still on 2.5.0 ignores
+the new setting and keeps the fixed count) and on the server
+`git pull && sudo systemctl restart qsysradio` (no migration).
+
 ## [2.5.0] - 2026-10-16
 
 ### Added

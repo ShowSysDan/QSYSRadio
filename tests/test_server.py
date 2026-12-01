@@ -687,6 +687,25 @@ def test_coming_up_forecast(app):
     assert 'ahead' not in op.get('/api/v1/now?station=FC').json['station']             # only when asked for
 
 
+def test_forecast_follows_the_cores_drawn_bumper_count(app):
+    """A bumper range (every 2 to 6 songs): the next bumper comes after the count the Core drew (its bumper_every),
+    the ones after it at the middle of the range."""
+    songs = [{'key': f'M/{c}.mp3', 'dir': 'M/', 'file': f'{c}.mp3', 'kind': 'music', 'artist': c.upper()} for c in 'abcdefghijklmn']
+    library_post(app, 'FR', songs + [{'key': 'I/b.wav', 'dir': 'I/', 'file': 'b.wav', 'kind': 'imaging'}])
+    state = dict(STATE, tracks_since_bumper=1, tracks_since_ad=0, bumper_every=5,
+                 decks={'A': {'state': 'playing', 'live': True, 'kind': 'music', 'key': 'M/a.mp3', 'file': 'a.mp3', 'artist': 'A',
+                              'elapsed': 10, 'remaining': 60, 'duration': 300}},
+                 settings={'bumper_every_n_tracks': 2, 'bumper_every_max_tracks': 6, 'ad_every_n_tracks': 0, 'crossfade_s': 4})
+    sync(app, station='FR', state=state)
+    kinds = [x['kind'] for x in signed_in(app, 'operator').get('/api/v1/now?station=FR&ahead=12').json['station']['ahead']]
+    bumpers = [i for i, k in enumerate(kinds) if k == 'imaging']
+    assert bumpers[:2] == [4, 9], kinds          # 4 more songs (1 + 4 = 5), then 4 (the middle of 2..6)
+    state['bumper_every'] = 9                    # out of range (an old or garbled report): the range's minimum
+    sync(app, station='FR', state=state)
+    kinds = [x['kind'] for x in signed_in(app, 'operator').get('/api/v1/now?station=FR&ahead=12').json['station']['ahead']]
+    assert kinds.index('imaging') == 1, kinds
+
+
 def test_forecast_fits_later_songs_to_ad_slots(app):
     """Not only the next song: every song the forecast lists is picked as the server will, by length near a slot."""
     names = ['c'] + [f's{i:02d}' for i in range(40)]

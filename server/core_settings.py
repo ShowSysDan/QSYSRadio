@@ -27,7 +27,10 @@ SPEC = [
      'Advertisements (each scheduled on the Advertisements page: mixed into breaks, N per hour, or off). Empty = none.'),
 
     ('bumper_every_n_tracks', 'Bumper every N songs', 'Bumpers & advertisements', 'int', 0, 50, 1, 4,
-     'How many songs between bumpers. 0 = never (Bumper now still works).'),
+     'How many songs between bumpers (the fewest, with a range below). 0 = never (Bumper now still works).'),
+    ('bumper_every_max_tracks', 'Bumper every N songs, at most', 'Bumpers & advertisements', 'int', 0, 50, 1, 0,
+     'For a range: with 3 above and 6 here, a bumper comes every 3 to 6 songs (a new random count after each '
+     'bumper). 0, or no more than the setting above = always exactly N.'),
     ('imaging_gain_db', 'Bumper level', 'Bumpers & advertisements', 'float', -40, 20, 0.5, 0,
      'Added to every bumper after level matching (dB). Lower it if bumpers sound hotter than the music.'),
     ('ad_every_n_tracks', 'Ad break every N songs', 'Bumpers & advertisements', 'int', 0, 50, 1, 0,
