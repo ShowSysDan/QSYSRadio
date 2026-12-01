@@ -257,7 +257,9 @@ ANALYZERS = {   -- {} = no file analysis
   fade-out (below), skip, silence in the last `end_guard_s`, a break on the free deck (ads, then a
   bumper) with the next song starting under its tail, stop after current,
   stop now.
-- **Breaks.** A bumper every `bumper_every_n_tracks` songs; an ad break every
+- **Breaks.** A bumper every `bumper_every_n_tracks` songs (or, with
+  `bumper_every_max_tracks` above it, every N to M songs: a new random count
+  after each bumper, reported to the server as `bumper_every`); an ad break every
   `ad_every_n_tracks` songs, and at the first song change after an hourly ad
   falls due. A break holds up to `ads_per_break` ads: the operator's pick,
   then ads owed this hour (the server's plan), then mix-ins (shuffled, not

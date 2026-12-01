@@ -586,5 +586,24 @@ local two = Fingerprint.of(S:mediaPath("Test/Tuning/") .. "B - Spot2.wav")
 check(one and two and one ~= two and one == MockCore.fingerprint(MockCore.lookup("Test/Tuning/", "A - Spot1.wav")),
   "different middles: different fingerprints")
 
+print("-- bumper range: every 2 to 4 songs, a new count after each bumper (2.6.0)")
+boot(songs(8, 8), BUMPERS)
+S.settings.bumper_every_n_tracks, S.settings.bumper_every_max_tracks, S.settings.artist_separation = 2, 4, 0
+MockCore.run(400)
+local gaps, songsSince, seen, inRange = {}, nil, {}, true
+for _, e in ipairs(EVENTS) do
+  if e.kind == "track_start" and songsSince then songsSince = songsSince + 1
+  elseif e.kind == "bumper_start" then
+    if songsSince then gaps[#gaps + 1] = songsSince; seen[songsSince] = true; inRange = inRange and songsSince >= 2 and songsSince <= 4 end
+    songsSince = 0
+  end
+end
+local kinds = 0
+for _ in pairs(seen) do kinds = kinds + 1 end
+check(#gaps >= 5 and inRange and kinds >= 2, "gaps between bumpers " .. table.concat(gaps, ",") .. ": all 2 to 4, not all equal")
+check(S:snapshot(MockCore.clock).bumper_every >= 2 and S:snapshot(MockCore.clock).bumper_every <= 4, "the drawn count is reported as bumper_every")
+S.settings.bumper_every_max_tracks = 0
+check(S:bumperGap() == 2, "max 0: exactly bumper_every_n_tracks again")
+
 print("")
 print(fails == 0 and "ALL CHECKS PASSED" or (fails .. " CHECK(S) FAILED"))
