@@ -6,6 +6,10 @@
   const fmt = (v) => (v === null || v === undefined) ? '–' : (v === '' ? '(none)' : String(v));
   const SOURCE = { station: 'this station', all: 'all stations', default: 'default' };
   const unsaved = (el) => !!el.querySelector('.changed');
+  // the folder settings: picked more easily in the folder browser on their library page
+  const BROWSE = { music_dir: ['music', 'Music'], imaging_dir: ['imaging', 'Imaging & IDs'], ads_dir: ['ads', 'Advertisements'] };
+  const browseHint = (name) => (BROWSE[name] ? ' Or pick it in the folder browser: <a href="/library/' + BROWSE[name][0] + '">' +
+    esc(BROWSE[name][1]) + '</a> page, Change folder….' : '');
 
   // one settings form: el = the groups container, src() = its API url, where = what the "running" column is,
   // body(out) = what to post, after(d) = after each render
@@ -54,7 +58,7 @@
             return '<div class="set-row' + (s.override != null ? ' is-set' : '') + '"><label class="nm" for="' + el.id + '-' + esc(s.name) + '">' + esc(s.label) + '</label>' +
               '<div class="field">' + field(s, eff) +
               '<span class="unit">' + esc(u) + '</span></div>' +
-              '<div class="help">' + esc(s.help) + (num ? ' Range ' + esc(s.min) + '–' + esc(s.max) + (u ? ' ' + u : '') + '.' : '') + '</div>' +
+              '<div class="help">' + esc(s.help) + browseHint(s.name) + (num ? ' Range ' + esc(s.min) + '–' + esc(s.max) + (u ? ' ' + u : '') + '.' : '') + '</div>' +
               '<div class="state">' + (s.override != null ? '<span class="ovr">' + from + '</span>' : from) +
               (scope === 'all' ? '' : ' · ' + (s.server_only ? 'server' : where) + ': ' + run) +
               (s.override != null ? ' <button type="button" class="linkbtn" data-reset="' + esc(s.name) + '">' + back + '</button>' : '') +
@@ -143,13 +147,14 @@
         'folders are left out here. ' : '';
       if (d.scope === 'all') {
         note.className = 'banner';
-        note.textContent = 'Every station uses these unless it sets its own. The folders (music, imaging, advertisements) are set per station.';
+        note.textContent = 'Every station uses these unless it sets its own. The folders (music, imaging, advertisements) are set per station: ' +
+          'choose a station above, or use Change folder… on its Music, Imaging & IDs and Advertisements pages.';
       } else if (noFolder) {
         // the folder the Core reports once it runs these settings (its radio.lua may have been edited)
         const dir = d.in_sync && music.running != null ? music.running : music.default;
         note.className = 'banner wait';
         note.textContent = songsOnly + d.station + ' has no music folder of its own: it plays radio.lua\'s fallback folder (' + fmt(dir) +
-          '). Set Music folder under Library.';
+          '). Set Music folder under Library, or choose it on the Music page (Change folder…).';
       } else if (one) {
         note.className = 'banner';
         note.textContent = songsOnly;

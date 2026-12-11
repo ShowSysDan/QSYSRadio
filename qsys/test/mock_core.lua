@@ -1,7 +1,7 @@
 --[[---------------------------------------------------------------------------
   MockCore :: an offline stand-in for the Q-SYS Lua runtime
   File:    qsys/test/mock_core.lua
-  Version: 0.7.0
+  Version: 0.8.0
 
   Enough of Component / Timer / dir / Design / Network / Controls / json / io
   to run radio.lua (and probe.lua) under plain Lua 5.3 with a simulated
@@ -30,6 +30,8 @@
   = "raw", the default), 40 hex digits ("hex"), or no Crypto at all (false);
   spec.ioSeek = false: files open without seek. MockCore.io counts opens, digests
   and the most bytes read from one open file.
+  MockCore.dirGets counts dir.get calls; MockCore.listing(rel), when set, answers
+  dir.get of media/Audio/<rel> first (a nested tree for the folder browser; nil: as usual).
 
   Usage (see run_mock.py / scenario_basic.lua):
     dofile("qsys/test/mock_core.lua")
@@ -563,10 +565,16 @@ function MockCore.setup(spec)
   Design = { GetStatus = function() return { Platform = "MockCore", DesignName = "mock", IsRedundant = false } end }
   System = { BuildVersion = "mock", IsEmulating = true }
   Network = { Interfaces = function() return { { Interface = "LAN A", Address = "127.0.0.1" } } end }
+  MockCore.dirGets, MockCore.listing = 0, nil
   dir = {
     get = function(path)
+      MockCore.dirGets = MockCore.dirGets + 1
       local rel = path:gsub("/+", "/"):match("^media/Audio/?(.*)$")   -- media/Audio (the probe's walk) too
       if rel == nil then return nil end
+      if MockCore.listing then
+        local out = MockCore.listing(rel)
+        if out ~= nil then return out end
+      end
       if rel == "" then
         local out = {}
         for d in pairs(MockCore.dirs) do out[#out + 1] = { name = d:gsub("/$", ""), size = 4096, type = "directory" } end

@@ -2,7 +2,7 @@
 -- background-music zone), its file analysis players and file fingerprints. Docs: README.md.
 -- Station settings are edited on the server's web page and pushed here; SETTINGS below are only the
 -- fallback until the server has been reached once.
-RADIO_VERSION = "2.6.0"
+RADIO_VERSION = "2.7.0"
 
 CFG = {
   SERVER_URL = "",     -- e.g. "http://10.0.0.20:5410"; "" = run standalone
@@ -37,6 +37,7 @@ local K = {
   outbox_max = 10000, outbox_big = 2000, outbox_big_s = 120, events_max = 500, history_max = 50, queue_max = 100, analyze_max = 100,
   fault_after = 5, retry_s = 30, retry_max_s = 300, healthy_s = 600,
   fingerprint_s = 0.5, fingerprint_chunk = 65536, fingerprint_max = 50,
+  browse_folders = 300, browse_files = 200, browse_name = 800, browse_path = 1024, browse_keep_s = 30,
 }
 -- only what must survive a reboot while the server is unreachable; everything else lives on the server
 FILES = { outbox = "media/_radio/outbox.json", settings = "media/_radio/settings.json" }
@@ -83,6 +84,31 @@ local function shuffled(list)               -- a shuffled copy
     out[j] = v
   end
   return out
+end
+-- valid UTF-8 (no surrogates), the only names json.encode may send; Lua 5.3's utf8 library when there is one
+local function utf8ok(s)
+  if s:find("\237[\160-\191]") or s:find("\224[\128-\159]") or s:find("\240[\128-\143]") or s:find("\244[\144-\191]") then
+    return false                              -- surrogates, overlongs, past U+10FFFF
+  end
+  if utf8 and utf8.len then return utf8.len(s) ~= nil end
+  local i, n = 1, #s
+  while i <= n do
+    local c = s:byte(i)
+    local k = c < 0x80 and 0 or (c >= 0xC2 and c < 0xE0) and 1 or (c >= 0xE0 and c < 0xF0) and 2 or (c >= 0xF0 and c < 0xF5) and 3
+    if not k then return false end
+    for j = i + 1, i + k do
+      local b = s:byte(j)
+      if not b or b < 0x80 or b > 0xBF then return false end
+    end
+    i = i + k + 1
+  end
+  return true
+end
+-- at most n bytes, cut on a character boundary
+local function utf8cut(s, n)
+  if #s <= n then return s end
+  while n > 0 and s:byte(n + 1) >= 0x80 and s:byte(n + 1) < 0xC0 do n = n - 1 end
+  return s:sub(1, n)
 end
 local function memKb()                      -- the Lua memory in use, KB
   local ok, kb = pcall(collectgarbage, "count")
@@ -510,6 +536,12 @@ function Station:track(key)
   return { key = key, dir = folder, name = key:sub(#folder + 1) }, false
 end
 
+local function byName(a, b) return tostring(a.name) < tostring(b.name) end
+-- a dir.get entry the players can play
+local function isAudio(e)
+  return e.type ~= "directory" and SUPPORTED_EXT[(tostring(e.name):match("%.([%w]+)$") or ""):lower()] == true
+end
+
 -- its files of one kind in dirRel; the records are shared with every station that lists the same folder.
 -- learned: gets the figures of each file listed (unsupported ones too)
 function Station:listAudio(dirRel, kind, learned)
@@ -522,13 +554,15 @@ function Station:listAudio(dirRel, kind, learned)
     log("%s: library: cannot list %s", self.id, path)
     return out
   end
-  table.sort(entries, function(a, b) return tostring(a.name) < tostring(b.name) end)
+  table.sort(entries, byName)
   local id = kind .. "|" .. dirRel .. "|" .. path
-  local old, new = SHARED[id] or NONE, {}
+  local old, new, bad = SHARED[id] or NONE, {}, 0
   for _, e in ipairs(entries) do
     local name = tostring(e.name)
-    local ext = (name:match("%.([%w]+)$") or ""):lower()
-    if e.type ~= "directory" and SUPPORTED_EXT[ext] then
+    local audio = isAudio(e)
+    if audio and not utf8ok(name) then
+      bad = bad + 1                               -- json.encode must never see it
+    elseif audio then
       local size, tr = tonumber(e.size) or 0, old[name]
       if not (tr and tr.size == size) then
         local artist, title = parseName(name)
@@ -540,8 +574,54 @@ function Station:listAudio(dirRel, kind, learned)
       if not (L and L.unsupported) then out[#out + 1] = tr end
     end
   end
+  if bad > 0 then log("%s: library: %d file(s) with names that are not UTF-8 skipped in %s", self.id, bad, path) end
   SHARED[id], lib.folders[kind] = new, id
   return out
+end
+
+-- the folder browser: one folder under the players' root (its subfolders, its audio files), for the panel
+function Station:listFolder(path, id)
+  local out = { path = path, id = id }
+  if not self.built then out.error = "station not built"; return out end
+  local root = self.lib.root
+  out.root = root
+  if #path > K.browse_path or ("/" .. path .. "/"):find("/%.%.?/") or path:find("[\\\0]") or path:sub(1, 1) == "/" then
+    out.error = "unsafe path"
+    return out
+  end
+  local ok, entries = pcall(dir.get, self:mediaPath(path))
+  if not ok or type(entries) ~= "table" then out.error = "cannot list " .. root .. path; return out end
+  local dirs, names, sizes, skipped = {}, {}, {}, 0    -- filtered first: only folders and audio files are sorted
+  for _, e in ipairs(entries) do
+    local name = tostring(e.name)
+    local isDir = e.type == "directory"
+    if (isDir and name ~= "." and name ~= "..") or (not isDir and isAudio(e)) then
+      if not utf8ok(name) then skipped = skipped + 1
+      elseif isDir then dirs[#dirs + 1] = name
+      else names[#names + 1], sizes[name] = name, tonumber(e.size) or 0 end
+    end
+  end
+  entries = nil
+  table.sort(dirs)
+  table.sort(names)
+  local folders, files = {}, {}
+  for i = 1, math.min(#dirs, K.browse_folders) do folders[i] = utf8cut(dirs[i], K.browse_name) end
+  for i = 1, math.min(#names, K.browse_files) do files[i] = { name = utf8cut(names[i], K.browse_name), size = sizes[names[i]] } end
+  out.folders, out.files, out.audio = folders, files, #names
+  out.more_folders, out.more_files = #dirs > K.browse_folders, #names > K.browse_files
+  if skipped > 0 then out.skipped = skipped end
+  return out
+end
+
+-- the server's browse ask (reply part): listed once per (path, id), sent while asked (at most K.browse_keep_s);
+-- no ask drops it; mayList false: another station listed in this reply, so it waits for the next one. True when it listed
+function Station:browseFor(b, mayList)
+  local id = type(b) == "table" and type(b.path) == "string" and (type(b.id) == "string" or type(b.id) == "number") and tostring(b.id)
+  if not id then self.browse, self.browseAsk = nil, nil; return false end
+  local ask = self.browseAsk
+  if (ask and ask.path == b.path and ask.id == id) or not mayList then return false end
+  self.browseAsk, self.browse, self.browseAt = { path = b.path, id = id }, self:listFolder(b.path, id), now()
+  return true
 end
 
 -- a one-player station plays songs only (no bumpers, ads or IDs)
@@ -1739,7 +1819,8 @@ function Server.sync()
   for i, st in ipairs(Radio.stations) do
     local ok, part = guard(st, "sync", st.syncPart, st, t)
     if not ok then part = { station = st.id, ack = st.lastCmd, settings_rev = st.settingsRev, ads_rev = st.adsRev } end
-    part.events = share[st]
+    if st.browse and t - st.browseAt >= K.browse_keep_s then st.browse = nil end   -- the server asked for 20 s: never held for good
+    part.events, part.browse = share[st], st.browse
     if st.dropped > 0 then part.dropped = st.dropped end
     parts[i], sent[i] = part, { st = st, rev = st.rev, state = part.state ~= nil, events = part.events, dropped = part.dropped }
   end
@@ -1770,7 +1851,7 @@ function Server.synced(sent, shown, t, code, data, httpErr)
     if Server.fails >= 10 then for _, st in ipairs(Radio.stations) do st.libraryDirty = true end end   -- long outage: resend the libraries
   end
   Server.fails = 0
-  local done, changed, kept = {}, false, false
+  local done, changed, kept, listed = {}, false, false, false
   for _, s in ipairs(sent) do
     local st = Radio.byId[s.st.id] or s.st          -- rebuilt meanwhile: the station as it is now
     local r = replies[st.id]
@@ -1786,6 +1867,8 @@ function Server.synced(sent, shown, t, code, data, httpErr)
       if s.dropped then st.dropped = math.max(0, st.dropped - s.dropped) end
       changed = changed or type(r.settings) == "table"
       guard(st, "reply", st.applyReply, st, r)
+      local ok, did = guard(st, "browse", st.browseFor, st, r.browse, not listed)   -- one folder listing per reply for the Core
+      listed = listed or (ok and did == true)
     end
   end
   if next(done) then
@@ -1817,12 +1900,14 @@ function Server.loadLocal(ids)
     for _, id in ipairs(ids) do known[id] = true end
     for _, e in ipairs(box) do
       if type(e) == "table" then e.station = e.station or ids[1] end
-      if type(e) == "table" and known[e.station] then keep[#keep + 1] = e else lost = lost + 1 end
+      local ok, raw = pcall(json.encode, e)          -- an event an older script queued with a name that is not UTF-8
+      if type(e) == "table" and known[e.station] and ok and type(raw) == "string" and utf8ok(raw) then keep[#keep + 1] = e
+      else lost = lost + 1 end
     end
     while #keep > K.outbox_max do table.remove(keep, 1); lost = lost + 1 end
     Server.outbox, Server.onDisk = keep, true
     log("server: %d unsent events from the last run queued for replay%s", #keep,
-      lost > 0 and string.format(" (%d of stations no longer configured dropped)", lost) or "")
+      lost > 0 and string.format(" (%d dropped: of stations no longer configured, or not UTF-8)", lost) or "")
   end
   return saved
 end

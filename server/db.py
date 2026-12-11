@@ -190,7 +190,11 @@ def number(value):
     """A finite float or None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value) if math.isfinite(value) else None
+    try:
+        f = float(value)
+    except OverflowError:       # an int too big for a float
+        return None
+    return f if math.isfinite(f) else None
 
 
 def clean_json(value, depth=0):

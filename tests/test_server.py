@@ -22,7 +22,7 @@ os.environ.update(PG_APP_SCHEMA='qsr_test', PG_SHARED_SCHEMA='qsr_test_shared', 
                   WEB_THREADS='8', SYSLOG_HOST='')
 os.environ.pop('RADIO_ALLOW_NO_TOKEN', None)
 
-from server import ads, config, control, core_settings, db, fingerprints, logs, migrate  # noqa: E402
+from server import ads, browse, config, control, core_settings, db, fingerprints, logs, migrate  # noqa: E402
 
 if not db.is_configured():
     pytest.skip('no test database configured (QSYSRADIO_ENV_FILE)', allow_module_level=True)
@@ -559,6 +559,56 @@ def test_every_song_gets_played_end_to_end(app, tmp_path, monkeypatch):
         name = 'Artist1 - Song01.mp3'      # the formula, worked out here from the simulated file's bytes
         assert sql("SELECT fingerprint FROM qsr_test.library WHERE station = 'E2E' AND file = %s", (name,),
                    fetch=True)[0][0] == mock_fingerprint(name)
+
+
+def test_folder_browser_end_to_end(app, tmp_path, monkeypatch):
+    """radio.lua (MockCore) against this server: an admin opens folders of the station's media, the Core lists
+    each once in its sync and the panel reads the listing (folders, audio files only)."""
+    lupa = pytest.importorskip('lupa.lua53')
+    src = radio_lua_for('BRE')
+    if 'browseFor' not in src:
+        pytest.skip('this radio.lua has no folder browser')
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+    os.symlink(os.path.join(repo, 'qsys'), tmp_path / 'qsys')
+    monkeypatch.chdir(tmp_path)
+    client = app.test_client()
+    L = mock_core(lupa)
+    L.execute("""local songs = {}
+                 for i = 1, 6 do songs[i] = { name = string.format("Artist - Song%02d.mp3", i), duration = 30, level = -10 } end
+                 MockCore.setup{ seed = 3, dirs = { ["Test/Tuning/"] = songs, ["Test/Imaging/"] = {} } }
+                 MockCore.listing = function(rel)
+                   if rel == "" then return { { name = "Test", type = "directory", size = 0 },
+                                              { name = "notes.txt", type = "file", size = 3 } } end
+                   if rel == "Test/" then return { { name = "Tuning", type = "directory", size = 0 },
+                                                   { name = "Imaging", type = "directory", size = 0 } } end
+                 end""")
+
+    def handler(req):
+        r = client.post(req.Url.split('radio-server', 1)[1], data=req.Data,
+                        headers=dict(req.Headers.items()), content_type='application/json')
+        return r.status_code, r.get_data(as_text=True)
+
+    def ask(path):                   # what the panel's browser does when it opens a folder
+        def go():
+            conn = db.connect()
+            try:
+                browse.ask(conn, 'BRE', path)
+            finally:
+                conn.close()
+        return go
+    L.globals().MockCore.httpHandler = handler
+    L.execute(src)
+    for t, path in ((20, ''), (30, 'Test/'), (40, 'Test/Tuning/'), (50, 'Missing/')):
+        L.eval('MockCore.at')(t, ask(path))
+    L.eval('MockCore.run')(70)
+    admin = signed_in(app, 'admin')
+    get = lambda path: admin.get(f'/api/v1/browse?station=BRE&path={path}').json
+    root, test, tuning, missing = get(''), get('Test/'), get('Test/Tuning/'), get('Missing/')
+    assert (root['state'], root['root'], root['listing']['folders'], root['listing']['files']) == ('ready', 'Audio/', ['Test'], [])
+    assert test['listing']['folders'] == ['Imaging', 'Tuning']
+    assert [f['name'] for f in tuning['listing']['files']] == [f'Artist - Song{i:02d}.mp3' for i in range(1, 7)]
+    assert tuning['listing']['audio'] == 6 and tuning['state'] == 'ready'
+    assert missing['state'] == 'error' and missing['listing']['error']
 
 
 def test_three_stations_on_one_core_end_to_end(app, tmp_path, monkeypatch):
@@ -2251,6 +2301,25 @@ def test_login_rules(app):
     assert c.post('/login?next=//evil.com', data={'username': 'admin', 'password': 'pw'}).headers['Location'] == '/'
 
 
+def test_login_next_cannot_leave_the_site(app):
+    # browsers drop tabs / newlines before parsing: '/\t/evil.example' would be '//evil.example'
+    for bad in ('/\t/evil.example', '/\r\n/x', '/\n/evil.example', '//x', '/\\x', 'https://x', '/ /x', '/\x7f/x'):
+        c = app.test_client()
+        r = c.post('/login', data={'username': 'admin', 'password': 'pw', 'next': bad})
+        assert r.status_code == 302 and r.headers['Location'] == '/', bad
+        assert c.get('/login', query_string={'next': bad}).headers['Location'] == '/', bad       # signed in already
+    c = app.test_client()
+    assert c.get('/login?next=/%0d%0a/x').status_code == 200                                    # not a 500
+    assert c.post('/login?next=/%09/evil.example', data={'username': 'admin', 'password': 'pw'}).headers['Location'] == '/'
+    assert c.get('/login?next=/library/ads%3Fstation%3DS1').headers['Location'] == '/library/ads?station=S1'
+
+
+def test_oversized_body_is_refused(app):
+    body = b'{"x": "' + b'a' * (17 * 1024 * 1024) + b'"}'
+    r = app.test_client().post('/api/v1/core/sync', data=body, headers=dict(CORE, **{'Content-Type': 'application/json'}))
+    assert r.status_code == 413 and r.json['ok'] is False
+
+
 def test_library_pages(app):
     c = signed_in(app, 'viewer')
     assert c.get('/library').headers['Location'].endswith('/library/music')
@@ -2382,6 +2451,10 @@ def test_settings_validation_and_push(app):
     assert here(music_dir='').status_code == 400
     assert here(music_dir={'x': 1}).status_code == 400
     assert here(music_dir='../etc').status_code == 400
+    for bad in ('a/../b', 'a/./b', '.', 'x/..', 'a\\b', 'a\x00b', 'x' * 201):
+        assert here(music_dir=bad).status_code == 400, bad
+    for ok in ('Greatest Hits.../', '...', 'a..b/c'):
+        assert core_settings.coerce('music_dir', ok, core_settings.BY_NAME) == ok + ('' if ok.endswith('/') else '/'), ok
     assert save(bumper_every_n_tracks='4.5').status_code == 400
     assert save(nope=1).status_code == 400
     assert save(bumper_every_n_tracks='3.0', bumper_fade_s=2.5, imaging_gain_db=-3, stop_fade_s=4).json['changed'] == [
@@ -2468,6 +2541,265 @@ def test_folders_are_set_per_station_only(app):
         assert 'music_dir' not in {x['name'] for x in admin.get('/api/v1/settings?scope=all').json['settings']}
     finally:
         sql("DELETE FROM qsr_test.app_settings WHERE key = 'core.music_dir'")
+
+
+# ── Folder browser (2.7.0) ───────────────────────────────────────────────────
+
+def browse_core(app, station, core='BRC', version='2.7.0'):
+    """A 2.7.0 Core of one station that lists folders like radio.lua: it answers the reply's browse once, with
+    listing(path) as the Core's dir.get, and keeps sending it while the reply carries the same ask."""
+    held = {'ask': None, 'report': None, 'asks': []}
+
+    def step(listing=lambda path: {'folders': ['Test'], 'files': [{'name': 'a.mp3', 'size': 10}], 'audio': 1}):
+        part = {'station': station}
+        if held['report']:
+            part['browse'] = held['report']
+        r = batch(app, part, core=core, version=version).json['stations'][station]
+        ask = r.get('browse')
+        if ask is None or ask != held['ask']:
+            held['report'] = None
+        if ask and ask != held['ask']:
+            held['asks'].append(ask)
+            held['report'] = {**ask, 'root': 'Audio/', **listing(ask['path'])}
+        held['ask'] = ask
+        return r
+    return step, held
+
+
+def test_browse_needs_an_admin_and_a_valid_folder(app):
+    step, _ = browse_core(app, 'BR1')
+    step()
+    for user in ('operator', 'viewer'):
+        c = signed_in(app, user)
+        assert c.get('/api/v1/browse?station=BR1&path=').status_code == 403
+        assert c.post('/api/v1/browse', json={'station': 'BR1', 'path': ''}, headers=WEB).status_code == 403
+    admin = signed_in(app, 'admin')
+    for bad in ('../etc', 'a\\b', 'x\x00y', 'a/./b', 'x' * 201, 5):
+        r = admin.post('/api/v1/browse', json={'station': 'BR1', 'path': bad}, headers=WEB)
+        assert r.status_code == 400 and r.json['ok'] is False, bad
+    assert admin.get('/api/v1/browse?station=BR1&path=../x').status_code == 400
+    assert admin.post('/api/v1/browse', json={'station': 'NOPE', 'path': ''}, headers=WEB).status_code == 400
+    r = admin.post('/api/v1/browse', json={'station': 'BR1', 'path': '/Test//Tuning'}, headers=WEB).json
+    assert (r['path'], r['state'], r['root'], r['listing']) == ('Test/Tuning/', 'waiting', 'Audio/', None)
+    assert r['current'] == {'music_dir': 'Test/Tuning/', 'imaging_dir': 'Test/Imaging/', 'ads_dir': ''}
+    assert r['version'] == '2.7.0' and r['asked_at']
+
+
+def test_browse_asks_the_core_and_keeps_its_listing(app):
+    step, held = browse_core(app, 'BR2')
+    step()
+    admin = signed_in(app, 'admin')
+    get = lambda path='Test/': admin.get(f'/api/v1/browse?station=BR2&path={path}').json
+    ask = lambda path='Test/', **kw: admin.post('/api/v1/browse', json=dict(station='BR2', path=path, **kw), headers=WEB).json
+    assert ask()['state'] == 'waiting'
+    r = step()                                   # the reply carries the ask; the Core lists it
+    assert r['browse']['path'] == 'Test/' and r['browse']['id'].isdecimal()
+    assert get()['state'] == 'waiting'
+    # a listing with another id is ignored (and the ask is still carried)
+    good = held['report']
+    held['report'] = dict(good, id='1', folders=['Wrong'])
+    assert step()['browse'] == {'path': good['path'], 'id': good['id']} and get()['state'] == 'waiting'
+    held['report'] = good
+    assert 'browse' not in step()                # listed: no longer carried
+    v = get()
+    assert v['state'] == 'ready' and v['listed_at'] and v['root'] == 'Audio/'
+    assert v['listing'] == {'root': 'Audio/', 'folders': ['Test'], 'files': [{'name': 'a.mp3', 'size': 10}], 'audio': 1,
+                            'skipped': 0, 'more_folders': False, 'more_files': False}
+    assert 'browse' not in step()
+    # a listing younger than 30 s is answered without a new ask; refresh asks again with a new id
+    assert ask()['state'] == 'ready' and 'browse' not in step()
+    first = held['asks'][-1]['id']
+    assert ask(refresh=True)['state'] == 'waiting'
+    r = step()
+    assert r['browse']['id'] != first and int(r['browse']['id']) > int(first)
+    step()
+    assert get()['state'] == 'ready'
+    # an older listing: asked again (a new id)
+    sql("UPDATE qsr_test.folder_listings SET listed_at = NOW() - INTERVAL '40 seconds', "
+        "asked_at = NOW() - INTERVAL '41 seconds' WHERE station = 'BR2'")
+    assert ask()['state'] == 'waiting' and step()['browse']['id'] != held['asks'][-2]['id']
+    # an error listing is the error state; the newest ask of the station is the one carried
+    ask('Gone/')
+    r = step(lambda path: {'error': f'cannot list Audio/{path}'})
+    assert r['browse']['path'] == 'Gone/'
+    step()
+    v = get('Gone/')
+    assert v['state'] == 'error' and v['listing'] == {'root': 'Audio/', 'error': 'cannot list Audio/Gone/'}
+
+
+def test_browse_ask_is_carried_for_a_while_only(app):
+    step, held = browse_core(app, 'BR3')
+    step()
+    admin = signed_in(app, 'admin')
+    admin.post('/api/v1/browse', json={'station': 'BR3', 'path': ''}, headers=WEB)
+    assert step()['browse']['path'] == ''
+    held['report'] = None                        # a Core that never answers
+    sql("UPDATE qsr_test.folder_listings SET asked_at = NOW() - INTERVAL '21 seconds' WHERE station = 'BR3'")
+    assert 'browse' not in step()
+    assert admin.get('/api/v1/browse?station=BR3&path=').json['state'] == 'waiting'
+    # not asked again while one is still carried (unless refresh)
+    sql("UPDATE qsr_test.folder_listings SET asked_at = NOW() - INTERVAL '5 seconds' WHERE station = 'BR3'")
+    before = sql("SELECT ask_id FROM qsr_test.folder_listings WHERE station = 'BR3'", fetch=True)
+    admin.post('/api/v1/browse', json={'station': 'BR3', 'path': ''}, headers=WEB)
+    assert sql("SELECT ask_id FROM qsr_test.folder_listings WHERE station = 'BR3'", fetch=True) == before
+
+
+def test_browse_old_core_offline_and_pruning(app):
+    old, _ = browse_core(app, 'BR4', core='BRO', version='2.6.0')
+    old()
+    admin = signed_in(app, 'admin')
+    ask = lambda station, path='': admin.post('/api/v1/browse', json={'station': station, 'path': path}, headers=WEB).json
+    r = ask('BR4')
+    assert (r['state'], r['version']) == ('old_core', '2.6.0')
+    step, _ = browse_core(app, 'BR5', core='BRN')
+    step()
+    sql("UPDATE qsr_test.stations SET last_seen = NOW() - INTERVAL '16 seconds' WHERE station = 'BR5'")
+    assert ask('BR5')['state'] == 'offline'
+    sync(app, station='BR6', version='dev')      # a version that is not semver: not old
+    assert ask('BR6')['state'] == 'waiting'
+    # rows asked and listed over an hour ago go at the station's next ask
+    sql("""INSERT INTO qsr_test.folder_listings (station, path, ask_id, asked_at, listed_at) VALUES
+           ('BR5', 'Old/', '1', NOW() - INTERVAL '2 hours', NOW() - INTERVAL '61 minutes'),
+           ('BR5', 'Mid/', '1', NOW() - INTERVAL '2 hours', NOW() - INTERVAL '10 minutes'),
+           ('BR5', 'Never/', '1', NOW() - INTERVAL '2 hours', NULL)""")
+    ask('BR5', 'Other/')
+    assert {r[0] for r in sql("SELECT path FROM qsr_test.folder_listings WHERE station = 'BR5'", fetch=True)} == {
+        '', 'Mid/', 'Other/'}
+
+
+def test_browse_listing_from_the_core_is_cleaned(app):
+    step, held = browse_core(app, 'BR7')
+    step()
+    admin = signed_in(app, 'admin')
+    admin.post('/api/v1/browse', json={'station': 'BR7', 'path': 'X/'}, headers=WEB)
+    hostile = {'root': '../etc/', 'folders': ['ok', '../up', '..', '.', 'a/b', 'c\\d', 'n\x00ul', 7, None, 'L' * 300]
+               + ['f%d' % i for i in range(400)],
+               'files': [{'name': '<script>.mp3', 'size': 1e300}, {'name': '../x.mp3', 'size': 5}, 'junk',
+                         {'name': 'ok.wav', 'size': -4}, {'name': 'big.mp3', 'size': 12.0}] + [{'name': 'g%d.mp3' % i} for i in range(300)],
+               'audio': 'many', 'more_folders': 'yes', 'more_files': True, 'extra': {'x': 1}}
+    step(lambda path: hostile)
+    step()
+    v = admin.get('/api/v1/browse?station=BR7&path=X/').json
+    lst = v['listing']
+    assert v['state'] == 'ready' and v['root'] == 'Audio/' and lst['root'] is None and 'extra' not in lst
+    assert lst['folders'][:2] == ['ok', 'L' * 200] and len(lst['folders']) <= 300
+    assert all('/' not in n and '\\' not in n and '..' not in n and n != '.' for n in lst['folders'])
+    assert lst['files'][:3] == [{'name': '<script>.mp3', 'size': None}, {'name': 'ok.wav', 'size': None},
+                                {'name': 'big.mp3', 'size': 12}]
+    assert len(lst['files']) <= 200 and lst['audio'] == len(lst['files'])
+    assert (lst['more_folders'], lst['more_files']) == (False, True)
+    # a non-object browse, or one without id, changes nothing and fails nothing
+    for junk in ('x', [], {'path': 'X/'}, {'path': 5, 'id': '1'}, {'path': 'X\x00/', 'id': '1'}, {}):
+        r = batch(app, {'station': 'BR7', 'browse': junk}, core='BRC', version='2.7.0')
+        assert r.status_code == 200 and 'error' not in r.json['stations']['BR7']
+
+
+def test_browse_listing_names_with_dots_and_skipped(app):
+    step, held = browse_core(app, 'BR8')
+    step()
+    admin = signed_in(app, 'admin')
+    admin.post('/api/v1/browse', json={'station': 'BR8', 'path': 'Greatest Hits.../'}, headers=WEB)
+    step(lambda path: {'folders': ['Hits...', '..', '.', '...'], 'files': [{'name': 'Wait... What.mp3', 'size': 3},
+                                                                            {'name': '..', 'size': 1}],
+                       'audio': 2, 'skipped': 3})
+    step()
+    lst = admin.get('/api/v1/browse?station=BR8&path=Greatest Hits.../').json['listing']
+    assert lst['folders'] == ['Hits...', '...'] and lst['files'] == [{'name': 'Wait... What.mp3', 'size': 3}]
+    assert (lst['audio'], lst['skipped']) == (2, 3)
+    assert browse.clean_listing({'skipped': -1})['skipped'] == 0 and browse.clean_listing({'skipped': 10 ** 400})['skipped'] == 0
+    assert browse.clean_listing({'skipped': 2 ** 40})['skipped'] == 2 ** 31 - 1
+
+
+def test_a_bad_listing_never_fails_the_station_part(app):
+    step, held = browse_core(app, 'BR9')
+    step()
+    admin = signed_in(app, 'admin')
+    admin.post('/api/v1/browse', json={'station': 'BR9', 'path': 'X/'}, headers=WEB)
+    ask = step()['browse']
+    bad = [dict(ask, folders=['ok', '\ud800'], files=[{'name': 'a\udfff.mp3', 'size': 10 ** 400}], audio=10 ** 400,
+                root='Audio\ud800/', error=None),
+           dict(ask, error='cannot \ud800 list')]
+    for n, report in enumerate(bad):
+        r = batch(app, {'station': 'BR9', 'browse': report, 'events': [ev(100 + n, 'boot')]}, core='BRC', version='2.7.0')
+        part = r.json['stations']['BR9']
+        assert r.status_code == 200 and 'error' not in part and part['accepted'] == 1, part
+        lst = admin.get('/api/v1/browse?station=BR9&path=X/').json['listing']
+        assert lst == ({'root': None, 'folders': ['ok'], 'files': [], 'audio': 0, 'skipped': 0, 'more_folders': False,
+                        'more_files': False} if n == 0 else {'root': None, 'error': 'error'}), lst
+        sql("UPDATE qsr_test.folder_listings SET listed_at = NULL WHERE station = 'BR9'")
+    # whatever the listing makes the database refuse is rolled back alone, logged, and the ask still carried
+    real = browse.clean_listing
+    try:
+        browse.clean_listing = lambda report: {'x': '\x00'}
+        with logged() as lines:
+            r = batch(app, {'station': 'BR9', 'browse': ask, 'events': [ev(110, 'boot')]}, core='BRC', version='2.7.0')
+    finally:
+        browse.clean_listing = real
+    part = r.json['stations']['BR9']
+    assert 'error' not in part and part['accepted'] == 1 and part['browse'] == {'path': 'X/', 'id': ask['id']}
+    assert any(level == logging.WARNING and "folder listing of 'X/' not kept" in m for level, m in lines)
+    # the Core sends the same listing each second: the warning is logged once a while, not each time
+    try:
+        browse.clean_listing = lambda report: {'x': '\x00'}
+        with logged() as again:
+            batch(app, {'station': 'BR9', 'browse': ask, 'events': [ev(111, 'boot')]}, core='BRC', version='2.7.0')
+    finally:
+        browse.clean_listing = real
+    assert not any('not kept' in m for _, m in again)
+    with pytest.raises(ValueError):                 # a huge number in a setting is a 400, not a 500
+        core_settings.coerce('fade_in_s', 10 ** 400, core_settings.BY_NAME)
+    assert db.number(10 ** 400) is None and db.number(-10 ** 400) is None and db.number(2 ** 62) == float(2 ** 62)
+    assert db.number(float('inf')) is None and db.number(True) is None and db.number(3) == 3.0
+
+
+def test_browse_path_limits_are_the_cores(app, monkeypatch):
+    step, held = browse_core(app, 'BRA')
+    step()
+    admin = signed_in(app, 'admin')
+    post = lambda path: admin.post('/api/v1/browse', json={'station': 'BRA', 'path': path}, headers=WEB)
+    assert post('x' * 201).status_code == 400 and post('a\ud800/').status_code == 400
+    deep = 'é' * 200                                     # 200 characters, 401 bytes with the '/': the Core lists it
+    assert post(deep).json['path'] == deep + '/' and post(deep + '/').json['path'] == deep + '/'
+    assert step()['browse']['path'] == deep + '/'
+    step()
+    assert admin.get('/api/v1/browse', query_string={'station': 'BRA', 'path': deep}).json['state'] == 'ready'
+    monkeypatch.setattr(browse, 'PATH_BYTES', 400)
+    assert post(deep).status_code == 400 and post('é' * 199).status_code == 200
+    # the echoed path must match exactly: one cut, or with another '/', or too long, is ignored
+    monkeypatch.setattr(browse, 'PATH_BYTES', 1024)
+    admin.post('/api/v1/browse', json={'station': 'BRA', 'path': 'y' * 200, 'refresh': True}, headers=WEB)
+    ask = step()['browse']
+    assert ask['path'] == 'y' * 200 + '/'
+    for path in ('y' * 200, 'y' * 200 + '//', ask['path'] + 'z' * 1000):
+        held['report'] = dict(ask, path=path, folders=['no'])
+        assert step()['browse'] == ask and sql(
+            "SELECT listed_at FROM qsr_test.folder_listings WHERE station = 'BRA' AND path = %s", (ask['path'],), fetch=True)[0][0] is None
+    held['report'] = dict(ask, folders=['yes'])
+    step()
+    assert sql("SELECT listing->'folders' FROM qsr_test.folder_listings WHERE station = 'BRA' AND path = %s",
+               (ask['path'],), fetch=True)[0][0] == ['yes']
+
+
+def test_browse_reuse_window_and_row_cap(app):
+    step, _ = browse_core(app, 'BRB')
+    step()
+    admin = signed_in(app, 'admin')
+    post = lambda path='': admin.post('/api/v1/browse', json={'station': 'BRB', 'path': path}, headers=WEB)
+    ask_id = lambda: sql("SELECT ask_id FROM qsr_test.folder_listings WHERE station = 'BRB' AND path = ''", fetch=True)[0][0]
+    post()
+    first = ask_id()
+    sql("UPDATE qsr_test.folder_listings SET asked_at = NOW() - INTERVAL '9 seconds' WHERE station = 'BRB'")
+    post()
+    assert ask_id() == first                             # still carried a while: reused
+    sql("UPDATE qsr_test.folder_listings SET asked_at = NOW() - INTERVAL '11 seconds' WHERE station = 'BRB'")
+    post()
+    assert ask_id() != first                             # about to lapse: asked again
+    # a station keeps its newest rows only
+    sql("INSERT INTO qsr_test.folder_listings (station, path, ask_id, asked_at, listed_at) "
+        "SELECT 'BRB', 'P' || i || '/', '1', NOW() - i * INTERVAL '1 second', NULL FROM generate_series(1, 60) i")
+    post('New/')
+    paths = {r[0] for r in sql("SELECT path FROM qsr_test.folder_listings WHERE station = 'BRB'", fetch=True)}
+    assert len(paths) == browse.ROWS_MAX and {'New/', '', 'P1/'} <= paths and 'P49/' not in paths and 'P48/' in paths
 
 
 def test_settings_views_all_stations_and_one_station(app):

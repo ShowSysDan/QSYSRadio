@@ -195,7 +195,7 @@
       } else {
         if (kind === 'ad' && !q && !only) hourLine(d.items);
         R.setHTML($('lib'), html || '<tr><td colspan="' + HEAD[kind].length + '" class="empty-state">' + (q || only ? 'Nothing matches.'
-          : kind === 'ad' ? 'No advertisements yet. Set the Advertisements folder in Settings; the Core uploads its files after each scan.'
+          : kind === 'ad' ? 'No advertisements yet. Choose the Advertisements folder above (Change folder…); the Core uploads its files after each scan.'
           : 'No files yet. The Core uploads its library after each scan.') + '</td></tr>');
       }
       offset += d.items.length;
@@ -368,6 +368,7 @@
     if (!started) { started = true; load(false); }
     analysisLine(s && s.analysis, (R.core() || {}).fault);
     if ($('lib-one')) $('lib-one').hidden = !R.onePlayer();       // Imaging / Advertisements of a songs-only station
+    R.folderStatus();                                              // the folder strip (browse.js)
     if (!s) return;
     const p = d.recent[0] || {};
     const now = [s.library_at, p.id, p.ended_at, a.last, a.left, a.can, a.online].join('|');

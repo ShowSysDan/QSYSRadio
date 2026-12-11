@@ -3,7 +3,7 @@
 -- station's tick faults and rebuilds that station only; a bad reply part touches only its station; the
 -- outbox stays bounded through a long outage and every station's events arrive afterwards; a 3,000-file
 -- library goes up in parts (and again after a 409); per-file figures follow the folders a station lists now;
--- Lua memory does not grow over hours of play; the 1.x files become the first station's. Run with run_mock.py.
+-- Lua memory does not grow over hours of play (a folder listing held and asked anew); the 1.x files become the first station's. Run with run_mock.py.
 dofile("qsys/test/mock_core.lua")
 local json = require("json")
 
@@ -443,7 +443,7 @@ do
   print("-- hours of play: Lua memory does not grow")
   local wiring, cfg = MockCore.stations(3)
   local analyzers = MockCore.analyzers(1, wiring)
-  local plays, analyzed, cmdId = 0, 0, 0
+  local plays, analyzed, cmdId, browsed = 0, 0, 0, 0
   boot{
     players = wiring, stations = cfg, seed = 11, analyzers = analyzers,
     settings = { stations = {
@@ -464,6 +464,8 @@ do
         if part.station == "S3" and part.settings_rev ~= "m" .. slot % 2 then
           reply.settings, reply.settings_rev = { music_dir = "C/", imaging_dir = "", crossfade_s = 3 + slot % 2 }, "m" .. slot % 2
         end
+        if part.station == "S1" then reply.browse = { path = "A/", id = tostring(slot) } end   -- a folder listing, asked anew every 10 min
+        if part.browse and part.browse.audio == 25 then browsed = browsed + 1 end
         if part.station == "S1" and part.ads_rev ~= "p" .. slot then
           reply.ads, reply.ads_rev = { due = {}, mix = { "Ads/ad1.wav", "Ads/ad2.wav" }, next = "A/A3 - Song003.mp3", next_why = "rotation" }, "p" .. slot
         end
@@ -495,7 +497,8 @@ do
   local line = {}
   for _, m in ipairs(mem) do line[#line + 1] = string.format("%s %.0f KB", m.label, m.kb) end
   print("        Lua memory after a full collect: " .. table.concat(line, ", "))
-  check(plays > 300 and analyzed >= 4, string.format("4 h of play on 3 stations (%d songs, %d analyses)", plays, analyzed))
+  check(plays > 300 and analyzed >= 4 and browsed >= 24 * 25 and browsed <= 24 * 32,   -- each listing sent for 30 s at most
+    string.format("4 h of play on 3 stations (%d songs, %d analyses, %d parts with S1's folder listing)", plays, analyzed, browsed))
   local grew = mem[#mem].kb - mem[1].kb
   check(grew < 64, string.format("no growth from hour 1 to hour 4 (%+.0f KB)", grew))
   check(#Server.outbox < 50 and #EVENTS == 500, "bounded: the outbox drained, the event ring at 500")

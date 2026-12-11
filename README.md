@@ -380,6 +380,28 @@ The Core always asks; nothing connects to the Core. Both requests carry
   its own after the stations' parts, each station's lock first, in name
   order; `control.archive_missing`): hidden from the panel, its rows kept.
   Its next part, from any Core, clears it.
+- **Folder browser (2.7.0).** While an admin has the folder browser open on
+  a library page, that station's reply part carries `browse: {path, id}`
+  (the folder relative to the station's players' root, `''` = the root;
+  for at most 20 s after the ask, and only until a listing for that ask is
+  in). The Core lists that folder once per (path, id), with one `dir.get`
+  in the reply handler (never in the 250 ms / 50 ms timers; at most one
+  folder per reply for the whole Core, the next station's ask waits a
+  second; refused without listing: a `.` or `..` segment, `\`, NUL, a
+  leading `/`, over 1024 bytes), and sends `browse: {path, id, root,
+  folders, files: [{name, size}], audio, more_folders, more_files,
+  skipped?}` (or `{path, id, root?, error}`) in that station's parts until
+  a reply no longer asks for it, and for 30 s at most (so a listing can
+  never hold up the sync): at most 300 subfolder names and 200 audio files
+  (sorted; names cut to 800 bytes on a character boundary), `audio` counts
+  every audio file there, `skipped` the names that are not UTF-8 (left
+  out). One listing per station is held on the Core, never written to a
+  file. The server keeps the listing whose path matches the ask exactly
+  and whose id is the ask's (`folder_listings`, at most 50 rows a station,
+  cleaned: the Core is untrusted), in a savepoint of the station's own
+  transaction: a listing it cannot keep is logged and dropped, never
+  failing the station's part. The panel reads it (`GET /api/v1/browse`,
+  admins). A Core before 2.7.0 ignores the field.
 - **`POST /api/v1/core/library`, after each scan:** the station's files in
   parts of at most 1,000, `{station, boot, scan, part, parts, music_dir,
   imaging_dir, ads_dir, items: [{key, dir, file, kind, artist, title,
@@ -452,6 +474,7 @@ server/
   media.py            each file's figures, shared by every station (media_files, library_figures); which file a fingerprint is
   analysis.py         file analysis: each Core's job, runs and its cached list of files to measure
   fingerprints.py     file fingerprints: each Core's cached list of files owed one
+  browse.py           folder browser: an admin's ask to list a folder of a station's media, the Core's listings
   plays.py            play log queries
   db.py               pooled PostgreSQL access + small helpers
   logs.py             journald + remote syslog (background thread)
@@ -847,12 +870,14 @@ and the Core one analysis player or more for all of them:
 4. **Audio files.** Open Core Manager (browse to `https://<core-ip>`, or use
    Tools → Show Core Manager in Designer), then **Files** → **Audio**.
    Create the music and imaging folders and upload. The defaults are
-   `Test/Tuning/` and `Test/Imaging/` under `Audio`. Change them later on the
-   Settings page, for the station (Music folder, Imaging folder). FLAC, MP3
+   `Test/Tuning/` and `Test/Imaging/` under `Audio`. Change them later with
+   **Change folder…** on the station's Music / Imaging & IDs /
+   Advertisements page (a folder browser of the Core's media), or type them
+   on the Settings page for the station (Music folder, Imaging folder). FLAC, MP3
    and WAV are proven on the Core; WMA does not load. Put a few bumpers in
    the imaging folder, or set "Bumper every N songs" to 0. Ads are optional:
-   put them in their own folder and set the station's Advertisements folder
-   on the Settings page.
+   put them in their own folder and choose it with Change folder… on the
+   station's Advertisements page.
 5. **Script.** Add one Text Controller (or Control Script) for the whole
    Core. Open its Lua editor, paste all of `qsys/radio/radio.lua`, and change
    only `CFG`, with one `STATIONS` entry per station:
@@ -876,8 +901,8 @@ and the Core one analysis player or more for all of them:
 6. **Run.** Use File → Save to Core & Run. The script scans each station's
    folders and starts its first track on its Player 1. With
    `AUTOSTART = false` every station waits for Start on the dashboard. A new
-   station plays radio.lua's fallback folders until you set its own on the
-   Settings page (choose it in the header first).
+   station plays radio.lua's fallback folders until you set its own with
+   Change folder… on its Music page (choose it in the header first).
 7. **Check the Core.** In the script's Debug Output (times are UTC):
    ```
    16:00:01 radio 2.5.0 starting on Core 8 Flex (<design name>)
@@ -1180,7 +1205,9 @@ sudo journalctl -u qsysradio --since "1 hour ago" --no-pager | tail -n 50
 | Library page: a file "failed" with `timeout (…)` or `timed out` | The analysis player could not load the file, or never reported its end. It is tried again by the next run (Analyze new files right away: a day later, or at once with **Analyze new now**) |
 | "this station's Core does not analyze files: it needs radio.lua 2.1.0 or later with an analysis player (CFG.ANALYZERS)" | The station's Core runs radio.lua 1.x (no Core name): paste radio.lua 2.1.0 |
 | Journal: `core:<id> analysis sync failed, rolled back (the other stations go on): …` | The server could not make that Core's list of files to analyze (the line says why). The stations' parts were taken; it tries again with the next sync |
-| `Main: library: cannot list media/Audio/Test/Tuning/` | That folder is not on the Core: upload it, or change the station's Music folder on the Settings page |
+| `Main: library: cannot list media/Audio/Test/Tuning/` | That folder is not on the Core: upload it, or choose another with Change folder… on the station's Music page |
+| The folder browser says "the Core runs radio.lua 2.6.0" | Browsing needs radio.lua 2.7.0 on the Core: paste it. Until then type the folder on the Settings page |
+| The folder browser says the Core is offline, or keeps asking | The station's Core has not synced for 15 s: check the script is running and reaches the server (Debug Output) |
 | `! server: sync failed (403 ); N events queued`; journal: `/api/v1/core/sync: rejected request from <core-ip> (bad or missing X-Radio-Token)` | `CFG.SERVER_TOKEN` differs from `RADIO_API_TOKEN` (`grep ^RADIO_API_TOKEN= ~/QSYSRadio/.env`): paste it and run again |
 | Journal: `/api/v1/core/sync: refused, RADIO_API_TOKEN is not set in .env` | Re-run `sudo ./install.sh` (it generates one), then put it in `CFG.SERVER_TOKEN` |
 | `! server: sync failed (…)` with no 403 and nothing in the journal | The Core cannot reach the server: check `SERVER_URL`, the Core's routing and the firewall (steps 6, 10). Every station keeps playing, and the Core queues up to 10,000 events for all of them until it can |
@@ -1335,7 +1362,8 @@ timed), commands,
 sign-in and permissions, settings, the play log, per-file figures shared
 between stations (including two stations uploading at once), file
 fingerprints (a renamed file keeps its figures, the same name and size with
-other content parts, each Core's list), the data
+other content parts, each Core's list), the folder browser (admins only,
+asks carried in the reply until listed, hostile names cleaned), the data
 migrations (each in a scratch schema), failure handling, and radio.lua
 itself (MockCore) against the server: one station, three on one Core, and
 a one-player zone beside a radio station (plus the one-player rules: a
@@ -1446,6 +1474,25 @@ MockCore scenarios and `live_core.py`.
   as each file analysis result comes in, and once a minute (other
   operators' changes, this hour's ad slots); never while you are editing a
   row.
+- **The folder** (top of each library page): the folder the page's files
+  come from, as a path under the players' root (`Audio / Test / Tuning`),
+  for everyone; "No folder" when Imaging or Advertisements has none.
+  Admins get **Change folder…**: a folder browser of the station's media
+  on its Core. It opens at the folder in use; click a folder (or arrows and
+  Enter) to open it, Up / Backspace or a breadcrumb to go back, Refresh to
+  list again. Each folder shows its subfolders and the audio files in it
+  with their sizes (at most 300 folders and 200 files are shown, with how
+  many there are). Only the files directly in the chosen folder are played,
+  never its subfolders; the root itself cannot be chosen, nor a folder
+  whose name starts or ends with a space (shown dimmed). **Use this
+  folder** asks once more (with a warning when the folder has no audio
+  files), then saves the page's folder setting for the station, exactly as
+  the Settings page does: the Core scans again within a second and the list
+  follows. Imaging & IDs and Advertisements also offer **No folder**. Each
+  folder is asked of the Core when opened (about a second; a listing under
+  30 s old is shown at once); the browser says so when the Core is offline
+  or runs radio.lua before 2.7.0. Not offered on Imaging / Advertisements
+  for a one-player station.
 - **Pause ads / bumpers** (the pause button on the Next bumper / Next ad
   break cards, operators): for 30 min, 1 hour, until a time of day (the next
   time it comes round, server time) or until resumed; the card shows PAUSED
@@ -1470,7 +1517,8 @@ MockCore scenarios and `live_core.py`.
   unless it sets its own; a reset goes back to the default. A station: its
   own values on top; each setting says where its value comes from (this
   station, all stations, the default) and **use all stations (value)** takes
-  its own value away again. The folders (Library) are set per station only;
+  its own value away again. The folders (Library) are set per station only
+  (typed here, or chosen with Change folder… on the library pages);
   a station without a music folder of its own plays radio.lua's fallback,
   and the page says so. "Analyze new files" is set for All stations only
   (it is the Core's: its analysis players serve every station on it), so a
@@ -1881,6 +1929,7 @@ complete record.
 | 2.2.0 | One-player stations: background-music zones (one Audio Player, songs only) beside the radio stations, from the same radio.lua |
 | 2.3.0 | The Stations page: every station at a glance (what plays, its meter, Start / Stop / Skip), one poll for all of them |
 | 2.4.0 | File fingerprints: a file is known by its content, so a renamed or moved file keeps its figures; checked by the probe, off by itself on a Core that cannot |
+| 2.7.0 | Folder browser: choose each station's music, imaging and ads folders from the Core's media on the library pages |
 | Next | Ad campaigns (start / end dates, dayparts, daily caps) and proof-of-play reports |
 | Later | Alerts (dead air, Core offline, clock off) and scheduled events (a file at a set time) |
 

@@ -15,6 +15,7 @@
 </section>
 {% endif %}
 <section class="tile blue" data-kind="{{ kind }}" id="lib-tile">
+  <div class="fb-strip" id="lib-folder" aria-live="polite"><span class="dim small">Folder…</span></div>
   <form id="lib-form" class="toolbar" onsubmit="return false">
     <div class="chip-group" id="lib-filters"></div>
     <label class="grow">Search <input type="search" id="lib-q" placeholder="artist, title or file   ( / )"></label>
@@ -39,5 +40,37 @@
   <div class="more"><button type="button" id="lib-more" hidden>Load more</button></div>
   <div id="lib-totals" class="lib-totals"></div>
 </section>
+<dialog class="fb" id="fb" aria-labelledby="fb-title">
+  <div class="fb-card">
+    <div class="fb-head">
+      <div><div class="fb-title" id="fb-title">Choose the folder</div><div class="dim small">on <span id="fb-station"></span>'s Core</div></div>
+      <button type="button" class="icon fb-x" id="fb-x" title="Close (Esc)" aria-label="Close"></button>
+    </div>
+    <div class="fb-bar">
+      <button type="button" class="sm" id="fb-up" title="Up to the parent folder (Backspace)"><span>Up</span></button>
+      <nav class="fb-crumbs" id="fb-crumbs" aria-label="Folder path"></nav>
+      <button type="button" class="sm" id="fb-refresh" title="List this folder again"><span>Refresh</span></button>
+    </div>
+    <div class="fb-note" id="fb-note" hidden></div>
+    <div class="fb-body" id="fb-body"></div>
+    <div class="fb-info"><span id="fb-count"></span><span>Only the audio files directly in the chosen folder are played: its subfolders are not included.</span></div>
+    <div class="fb-foot" id="fb-foot">
+      <div class="fb-sel" id="fb-sel"></div>
+      <div class="fb-btns">
+        <button type="button" id="fb-none" title="Use no folder for these">No folder</button>
+        <button type="button" id="fb-cancel">Cancel</button>
+        <button type="button" class="primary" id="fb-use">Use this folder</button>
+      </div>
+    </div>
+    <div class="fb-confirm" id="fb-confirm" hidden>
+      <div class="fb-confirm-text" id="fb-confirm-text"></div>
+      <div class="fb-btns">
+        <button type="button" id="fb-back">Back</button>
+        <button type="button" class="primary" id="fb-yes">Yes, use this folder</button>
+      </div>
+    </div>
+  </div>
+</dialog>
 {% endblock %}
-{% block scripts %}<script src="{{ url_for('static', filename='js/library.js') }}?v={{ version }}"></script>{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/browse.js') }}?v={{ version }}"></script>
+<script src="{{ url_for('static', filename='js/library.js') }}?v={{ version }}"></script>{% endblock %}

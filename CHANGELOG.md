@@ -5,6 +5,65 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/). Every change
 ships as its own version: the top section always matches `VERSION`.
 
+## [2.7.0] - 2026-12-11
+
+### Added
+- **Folder browser on the library pages.** The Music, Imaging & IDs and
+  Advertisements pages show the folder their files come from at the top
+  (`Audio / Test / Tuning`, for everyone). Admins get **Change folder…**: a
+  browser of the station's media on its Core, opened at the folder in use,
+  with breadcrumbs, Up, Refresh, the subfolders and the audio files of each
+  folder (sizes; at most 300 folders and 200 files shown, with the counts),
+  keyboard control (arrows, Enter, Backspace, Esc) and a phone layout.
+  **Use this folder** confirms, then saves the page's folder setting for the
+  station, as the Settings page does (the Core scans again within a
+  second); Imaging & IDs and Advertisements also offer **No folder**. Only
+  files directly in a folder are played, and the browser says so. The
+  Settings page keeps its folder fields and points to the browser.
+  - Protocol: a station's sync reply part carries `browse: {path, id}`
+    while an admin's ask is waiting (20 s at most); radio.lua lists that
+    folder once per (path, id), with one `dir.get` in the reply handler
+    (never in the 250 ms / 50 ms timers), and sends `browse: {path, id,
+    root, folders, files, audio, more_folders, more_files}` (or `{path, id,
+    root?, error}`) in the station's parts until the reply stops asking.
+    Unsafe paths (`..`, `\`, NUL, a leading `/`, over 200 characters) are
+    refused without listing; one listing per station is held, capped
+    (`K.browse_folders`, `K.browse_files`, `K.browse_name`), never written
+    to a file.
+  - Server: migration 0021 (`folder_listings`), `server/browse.py`,
+    `GET` / `POST /api/v1/browse` (admins only). The Core's listing is kept
+    only when its id matches the ask, cleaned (names with `/`, `\`, NUL or
+    `..` dropped; lists and names capped) and escaped in the browser. A
+    listing under 30 s old is answered without asking again; rows an hour
+    old go at the station's next ask.
+
+### Security and robustness
+- **Names that are not UTF-8 never reach the sync.** The Core skips them in
+  a folder listing (counted as `skipped`) and in library scans (logged:
+  `… file(s) with names that are not UTF-8 skipped in …`); long names are
+  cut on a character boundary (at 800 bytes). One such name could
+  otherwise have made every sync of the Core fail. An event an older
+  radio.lua left in `outbox.json` with such a name is dropped at boot.
+- **A folder listing can never hold up the sync:** the Core sends it for
+  30 s at most (`K.browse_keep_s`), lists one folder per reply for the
+  whole Core, sorts only the names it keeps, and the server keeps a
+  listing in a savepoint (a listing it cannot store is logged and dropped,
+  the station's part goes on). Paths are limited to 1024 bytes on both
+  sides; a path is unsafe only with a `.` or `..` segment, so folder names
+  such as `Greatest Hits...` can be browsed and saved (the folder settings
+  follow the same rule).
+- **Sign-in no longer redirects off the site:** a `next` holding
+  whitespace or control characters (`/\t/evil.example`), or a scheme or
+  host, goes to the Dashboard; one with CR/LF no longer answers 500.
+- **Request bodies over 16 MiB are refused** (413) before they are read.
+- **Huge numbers** from the Core (a 400-digit integer) are dropped instead
+  of failing the station's part (`db.number`); in a setting they are a 400,
+  not a 500.
+
+Redeploy both: on the server `git pull && sudo systemctl restart qsysradio`
+(start.sh applies migration 0021), and paste radio.lua on the Core. Until
+the Core runs 2.7.0 the browser says so and the Settings fields still work.
+
 ## [2.6.0] - 2026-12-01
 
 ### Added

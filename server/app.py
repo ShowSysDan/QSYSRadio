@@ -13,15 +13,18 @@ from urllib.parse import urlparse
 
 from flask import Flask, g, jsonify, redirect, render_template, request, session, url_for
 
-from . import ads, analysis, auth, breaks, clock, config, control, db, forecast, logs, plays
+from . import ads, analysis, auth, breaks, browse, clock, config, control, db, forecast, logs, plays
 from .events import BadRequest
 from .migrate import discover
 
 VERSION = config.version()
 log = logs.setup()
 
+BODY_MAX = 16 * 1024 * 1024     # a request body larger than this gets 413 (a 1000-item library part is well under it)
+
 app = Flask(__name__)
 app.config['SECRET_KEY'] = config.get('SECRET_KEY') or None
+app.config['MAX_CONTENT_LENGTH'] = BODY_MAX
 
 
 def dbconn():
@@ -91,6 +94,12 @@ def _cancelled(exc):
 @app.errorhandler(403)
 def _forbidden(_exc):
     return _error(403, 'Not allowed', g.get('deny_message') or 'Your account does not have permission for that.')
+
+
+@app.errorhandler(413)
+def _too_large(_exc):
+    log.warning('%s %s refused: body over %d bytes (413)', request.method, request.path, BODY_MAX)
+    return _error(413, 'Too large', f'The request is larger than {BODY_MAX // (1024 * 1024)} MiB.')
 
 
 @app.before_request
@@ -175,7 +184,9 @@ def core_endpoint(f):
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     nxt = request.values.get('next') or ''
-    if not nxt.startswith('/') or nxt.startswith('//') or '\\' in nxt:
+    if (not nxt.startswith('/') or nxt.startswith('//') or '\\' in nxt
+            or any(c.isspace() or not c.isprintable() for c in nxt)       # browsers drop tabs / newlines: '/\t/evil'
+            or urlparse(nxt).scheme or urlparse(nxt).netloc):
         nxt = url_for('dashboard')
     if auth.current_user() and not auth.current_user()['deny']:
         return redirect(nxt)
@@ -452,6 +463,29 @@ def post_settings():
     changed, line = control.save_settings(dbconn(), body.get('settings'), auth.current_user(), station)
     write_logs([line])
     return jsonify(ok=True, changed=changed, scope='station' if station else 'all', station=station)
+
+
+def _browse_station(name):
+    station = _station(name)
+    if not station:
+        raise BadRequest('no station has connected yet')
+    return station
+
+
+@app.get('/api/v1/browse')
+@auth.admin_required
+def get_browse():
+    """?station=&path= -> the folder browser's view of that folder of the station's media (browse.view)."""
+    return jsonify(ok=True, **browse.view(dbconn(), _browse_station(None), request.args.get('path', '')))
+
+
+@app.post('/api/v1/browse')
+@auth.admin_required
+def post_browse():
+    """{station, path, refresh?}: ask the station's Core to list that folder (unless just listed); the same as GET."""
+    body = _json_body()
+    station = _browse_station(body.get('station'))
+    return jsonify(ok=True, **browse.ask(dbconn(), station, body.get('path'), body.get('refresh') is True))
 
 
 @app.get('/api/v1/server-settings')

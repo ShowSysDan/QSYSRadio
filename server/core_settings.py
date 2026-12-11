@@ -140,7 +140,7 @@ def coerce(name, raw, by_name=None):
         if not isinstance(raw, str):
             raise ValueError(f'{label}: must be a folder name')
         v = raw.strip().lstrip('/')
-        if '..' in v or '\\' in v or '\x00' in v or len(v) > 200:
+        if '\\' in v or '\x00' in v or len(v) > 200 or any(p in ('.', '..') for p in v.split('/')):
             raise ValueError(f'{label}: not a valid folder')
         if not v and name in REQUIRED:
             raise ValueError(f'{label}: required')
@@ -149,7 +149,7 @@ def coerce(name, raw, by_name=None):
         raise ValueError(f'{label}: must be a number')
     try:
         f = float(raw)
-    except ValueError:
+    except (ValueError, OverflowError):
         raise ValueError(f'{label}: must be a number')
     if not math.isfinite(f):
         raise ValueError(f'{label}: must be a number')

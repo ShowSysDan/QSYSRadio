@@ -15,14 +15,13 @@ the two: the sync part is answered {error} (the Core sends it again), the web
 write 409 (app.py; nothing changed, try again).
 """
 import json
-import time
 import uuid
 from datetime import timedelta
 
 import psycopg2
 import psycopg2.extensions
 
-from . import ads, analysis, breaks, clock, core_settings, cores, db, events, fingerprints, logs, media
+from . import ads, analysis, breaks, browse, clock, core_settings, cores, db, events, fingerprints, logs, media
 from .db import clean_json, iso, like, number, text
 from .events import BadRequest
 
@@ -109,9 +108,10 @@ class ScanIncomplete(BadRequest):
 
 def _station_sync(cur, station, part, core, version, boot, now):
     """One station's part of the Core's sync, in its own transaction under its station lock: events,
-    optional state, command ack and meters in; commands, settings and ads plan out (files to analyze are the
-    Core's: analysis.sync; a run the station had on a 1.x Core becomes its Core's: analysis.adopt). core None:
-    a 1.x Core (stations.core unchanged). Returns (reply, log_lines)."""
+    optional state, command ack, meters and a folder listing in; commands, settings, ads plan and a folder to
+    list out (browse.py; files to analyze are the Core's: analysis.sync; a run the station had on a 1.x Core
+    becomes its Core's: analysis.adopt). core None: a 1.x Core (stations.core unchanged). Returns (reply,
+    log_lines)."""
     ack = _int(part.get('ack'), 0, 2 ** 62, 0)
     state = _clean_state(part.get('state'))
     reply, lines = {}, []
@@ -179,12 +179,14 @@ def _station_sync(cur, station, part, core, version, boot, now):
         # a Core before 2.1.0 (a 1.x body or a 2.0.0 part) measured files on its on-air decks: its list is
         # cleared and it gets no more (radio.lua 2.1.0 measures them on its analysis players)
         reply.update(analyze=[], analyze_rev='')
+    more, notes = browse.sync(cur, station, part.get('browse'))     # the folder browser: a listing in, an ask out
+    reply.update(more)
+    lines += notes
     if core and prev and prev['job']:      # its run from a 1.x Core (kept by migration 0017) becomes its Core's
         lines += analysis.adopt(cur, station, core)
     return reply, lines
 
 
-_failed_logged = {}         # station (or core:<id>) -> monotonic time its failure was last logged
 
 
 def archive_missing(cur, core, listed):
@@ -222,11 +224,8 @@ def _part_failed(conn, name, exc):
             raise exc
         raise db.DatabaseUnavailable(f'database lost during the Core sync: {exc}'.strip()) from exc
     error = text(str(exc).strip() or type(exc).__name__, 300)
-    t, lines = time.monotonic(), []
-    if t - _failed_logged.get(name, -1e9) >= FAIL_LOG_S:
-        if len(_failed_logged) > 1000:
-            _failed_logged.clear()
-        _failed_logged[name] = t
+    lines = []
+    if logs.throttled('sync:' + name, FAIL_LOG_S):
         lines.append((30 if isinstance(exc, BadRequest) else 40,
                       f'{name if name.startswith("core:") else "station=" + name} sync failed, rolled back '
                       f'(the other stations go on): {type(exc).__name__}: {error}'))
@@ -247,7 +246,7 @@ CORE_JOBS = (('analysis', analysis, 'analyze_rev'), ('fingerprint', fingerprints
 def core_sync(conn, payload, now, log):
     """The Core's once-a-second request. Returns the reply; log(lines) is called after each commit.
     2.x: {version, boot, core, mem_kb, analyze_rev?, analyzers?, fingerprint_rev?, stations: [{station, ack,
-    settings_rev, ads_rev, meters, state?, events?, dropped?}]} -> {stations: {id: reply | {error}}, analyze?,
+    settings_rev, ads_rev, meters, state?, events?, dropped?, browse?}]} -> {stations: {id: reply | {error}}, analyze?,
     analyze_rev?, fingerprint?, fingerprint_rev?}; each station is its own transaction (its lock held for its
     work only, committed before the next): one station's failure rolls back that station alone, which gets
     {error} and sends its events again. Then the Core's own lists, each in its own transaction: its next files

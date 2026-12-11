@@ -175,6 +175,15 @@ control panel, settings, library, sign-in, syslog). README.md has the design.
   per fingerprint, one per (file, size) only while not fingerprinted; `media.link` puts a library row
   fingerprinted at its size on its fingerprint's row. Lock order: the station's own library row,
   then at most two `media_files` rows by primary key, locked in id order.
+- Folder browser (`browse.py`; radio.lua `Station:browseFor` / `listFolder`): a station's reply part carries
+  `browse` {path, id} while an admin's ask (`folder_listings`, `browse.ask`, under `db.lock_station`) has no
+  listing newer than it and is at most 20 s old; the Core lists it once per (path, id) with one `dir.get` in the
+  reply handler (never in `Tick` / `Fast`; unsafe paths refused unlisted), holds that one listing on the station
+  (`st.browse`, capped by `K.browse_*`, no file) and sends it in the station's parts until a successful reply
+  part stops asking, 30 s at most (`K.browse_keep_s`); one listing per reply for the whole Core. Names that are
+  not UTF-8 never go into anything the Core sends (`utf8ok` / `utf8cut`). The server keeps it only when path
+  and id match (`browse.sync`, in a savepoint of the station's part: it never fails the part), cleaned
+  (`browse.clean_listing`). Paths: at most 1024 bytes, unsafe only with a `.` / `..` segment, both sides. Panel: `browse.js` on the library pages; the folder is saved as a setting.
 - Ads: the server sends `ads` {due, mix, next, next_why, ident, no_bumpers} when `ads_rev` differs
   (`ads.py`); the Core only plays the plan (without one, every ad is a mix-in). The plan
   is cached per station (`ads.cached_plan`: made again when the station's events were

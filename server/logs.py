@@ -161,6 +161,19 @@ def syslog_settings(overrides=None):
 
 
 _lock = threading.Lock()
+_last = {}                  # throttled(): key -> monotonic time it was last let through
+
+
+def throttled(key, every_s):
+    """True at most once per every_s seconds for a key (a failure that repeats each sync is logged once a while)."""
+    t = time.monotonic()
+    if t - _last.get(key, -1e9) < every_s:
+        return False
+    if len(_last) > 1000:
+        _last.clear()
+    _last[key] = t
+    return True
+
 _current = {'settings': None, 'handler': None, 'listener': None}
 
 

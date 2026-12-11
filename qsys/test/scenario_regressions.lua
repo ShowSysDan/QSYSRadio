@@ -605,5 +605,129 @@ check(S:snapshot(MockCore.clock).bumper_every >= 2 and S:snapshot(MockCore.clock
 S.settings.bumper_every_max_tracks = 0
 check(S:bumperGap() == 2, "max 0: exactly bumper_every_n_tracks again")
 
+;(function()                                      -- its own function: the main chunk's Lua stack stays as it was
+-- the folder browser (2.7.0 dev): a fake server that answers 400 to a body that is not UTF-8, as Flask does
+local ask, bodies = {}, {}
+local function browseBoot(tree, music)
+  for _, f in ipairs({ "outbox", "settings" }) do os.remove("media/_radio/" .. f .. ".json") end
+  local logged, realPrint = {}, print
+  print = function(line) logged[#logged + 1] = tostring(line); realPrint(line) end
+  MockCore.setup{ seed = 2, dirs = { ["Test/Tuning/"] = music or songs(3, 40), ["Test/Imaging/"] = BUMPERS } }
+  MockCore.listing = function(rel) return tree[rel] end
+  ask, bodies = {}, {}
+  MockCore.serve{
+    down = function(req) if not utf8.len(req.Data) or req.Data:find("\237[\160-\191]") then return 400, "", "" end end,
+    sync = function(part) bodies[#bodies + 1] = part.browse or false; return { commands = {}, browse = ask[part.station] } end,
+  }
+  MockCore.loadRadio{ SERVER_URL = "http://radio-server:5410" }
+  print = realPrint
+  S = Radio.stations[1]
+  return logged
+end
+local function entry(name, isDir) return { name = name, size = isDir and 4096 or 5, type = isDir and "directory" or "file" } end
+
+print("-- browse: a name over 800 bytes in multibyte UTF-8 is cut on a character boundary (2.7.0 dev cut bytes: the")
+print("   broken name made every sync of the Core a 400, and the listing was held for good)")
+local JP = string.rep("\230\151\165", 300)
+browseBoot({ ["Jp/"] = { entry(JP, true), entry(JP .. ".mp3") } })
+MockCore.run(3)
+ask.Main = { path = "Jp/", id = "1" }
+MockCore.run(3)
+local b = bodies[#bodies]
+check(Server.fails == 0 and b and b.folders and #b.folders[1] == 798 and utf8.len(b.folders[1]) == 266 and utf8.len(b.files[1].name) == 266,
+  "sent cut to 798 bytes, valid UTF-8; every sync answered (" .. Server.fails .. " failed)")
+
+print("-- browse: names that are not UTF-8 are skipped and counted (2.7.0 dev sent them: every sync a 400)")
+browseBoot({ ["X/"] = { entry("bad\255", true), entry("caf\233.mp3"), entry("x\237\160\128.mp3"), entry("ok.mp3") } })
+MockCore.run(3)
+ask.Main = { path = "X/", id = "1" }
+MockCore.run(3)
+b = bodies[#bodies]
+check(Server.fails == 0 and b and b.skipped == 3 and #b.folders == 0 and #b.files == 1 and b.audio == 1,
+  "skipped = 3 (a surrogate too), ok.mp3 listed, syncs answered")
+
+print("-- browse: a listing held while every part is answered { error } is dropped 30 s after it was made (2.7.0 dev")
+print("   sent it in every body for as long as the failure lasted)")
+browseBoot({ ["X/"] = { entry("a.mp3") } })
+MockCore.serve{ sync = function(part)
+  bodies[#bodies + 1] = part.browse or false
+  if #bodies > 6 then return { error = "boom" } end
+  return { commands = {}, browse = { path = "X/", id = "1" } }
+end }
+MockCore.run(40)
+check(S.browse == nil and bodies[#bodies] == false and bodies[#bodies - 1] == false and MockCore.dirGets > 0, "dropped, no longer sent")
+
+print("-- browse: a folder whose name holds '..' (Hits.../) is listed, and a path over 200 bytes within the server's 200")
+print("   characters is asked of dir.get (2.7.0 dev refused both as 'unsafe path')")
+local deep = string.rep("\208\175", 120) .. "/"
+browseBoot({ ["Hits.../"] = { entry("a.mp3") }, [deep] = { entry("b.mp3") } })
+MockCore.run(3)
+ask.Main = { path = "Hits.../", id = "1" }
+MockCore.run(2)
+local hits = bodies[#bodies]
+ask.Main = { path = deep, id = "2" }
+MockCore.run(2)
+b = bodies[#bodies]
+check(hits and hits.error == nil and hits.audio == 1 and b and b.error == nil and b.audio == 1, "both listed")
+
+print("-- browse: at most one folder listing per sync reply for the Core (2.7.0 dev listed every station's in one reply)")
+do
+  local rw, rc = MockCore.stations(2)
+  for _, f in ipairs({ "outbox", "settings" }) do os.remove("media/_radio/" .. f .. ".json") end
+  MockCore.setup{ seed = 2, players = rw, dirs = { ["Test/Tuning/"] = songs(3, 40), ["Test/Imaging/"] = BUMPERS } }
+  local perReply, most = 0, 0
+  MockCore.listing = function(rel) if rel == "X/" then perReply = perReply + 1; most = math.max(most, perReply); return { entry("a.mp3") } end end
+  MockCore.serve{ sync = function(part, body)
+    if part.station == body.stations[1].station then perReply = 0 end
+    return { commands = {}, browse = { path = "X/", id = "1" } }
+  end }
+  MockCore.loadRadio(function(cfg) cfg.SERVER_URL, cfg.STATIONS = "http://radio-server:5410", rc end)
+  MockCore.run(5)
+  check(most == 1 and Radio.stations[1].browse and Radio.stations[2].browse, "both listed, never two in one reply")
+end
+
+print("-- library: file names that are not UTF-8 are skipped and logged (2.6.0 and before put them in the library: its")
+print("   upload, and once one played every sync, got a 400 from the server)")
+local music = songs(3, 40)
+music[#music + 1] = { name = "Z - Caf\233.flac", duration = 40, level = -10 }
+local logged = browseBoot({}, music)
+MockCore.run(5)
+local said = false
+for _, l in ipairs(logged) do if l:find("1 file(s) with names that are not UTF-8 skipped", 1, true) then said = true end end
+local up = MockCore.libraries.Main
+check(#S.lib.music == 3 and said and up and up.last and #up.last.items >= 3, "3 songs listed, the bad one skipped and logged; the library went up")
+
+
+print("-- outbox.json: an event queued with a name that is not UTF-8 is dropped at boot (2.6.0 and before replayed it:")
+print("   every sync a 400, the events kept for good)")
+for _, f in ipairs({ "outbox", "settings" }) do os.remove("media/_radio/" .. f .. ".json") end
+local fh = io.open("media/_radio/outbox.json", "w")
+fh:write('[{"station":"Main","kind":"song_end","seq":1,"boot":"old","file":"Caf\233.mp3"},' ..
+  '{"station":"Main","kind":"song_end","seq":2,"boot":"old","file":"ok.mp3"}]')
+fh:close()
+local sent = {}
+MockCore.setup{ seed = 2, dirs = { ["Test/Tuning/"] = songs(3, 40), ["Test/Imaging/"] = BUMPERS } }
+MockCore.serve{
+  down = function(req) if not utf8.len(req.Data) then return 400, "", "" end end,
+  sync = function(part) for _, e in ipairs(part.events or {}) do if e.boot == "old" then sent[#sent + 1] = e.file end end
+    return { commands = {}, accepted = #(part.events or {}) } end,
+}
+MockCore.loadRadio{ SERVER_URL = "http://radio-server:5410" }
+MockCore.run(5)
+check(Server.fails == 0 and #sent == 1 and sent[1] == "ok.mp3", "the good event replayed, the bad one dropped, syncs answered")
+
+print("-- browse: without the utf8 library, overlong and out-of-range names are refused too (2.7.0 dev fallback took them)")
+local lib = utf8
+utf8 = nil
+browseBoot({ ["X/"] = { entry("\224\128\128.mp3"), entry("\240\128\128\128.mp3"), entry("\244\144\128\128.mp3"),
+  entry("\237\160\128.mp3"), entry("Caf\195\169.mp3") } })
+MockCore.serve{ sync = function(part) bodies[#bodies + 1] = part.browse or false; return { commands = {}, browse = { path = "X/", id = "1" } } end }
+MockCore.run(3)
+utf8 = lib
+b = S.browse
+check(b and b.skipped == 4 and #b.files == 1 and b.files[1].name == "Caf\195\169.mp3", "4 skipped, the valid one listed")
+
+end)()
+
 print("")
 print(fails == 0 and "ALL CHECKS PASSED" or (fails .. " CHECK(S) FAILED"))
