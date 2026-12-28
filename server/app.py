@@ -66,6 +66,11 @@ def _signin_unavailable(exc):
     return _error(503, 'Sign-in unavailable', str(exc))
 
 
+@app.errorhandler(auth.AccessUnavailable)
+def _access_unavailable(_exc):                     # APP_ACCESS_ENFORCE=1 only; app_access logged why
+    return _error(503, 'Sign-in unavailable', 'QSYSRadio cannot check your access right now. Reload in a moment.')
+
+
 @app.errorhandler(BadRequest)
 def _bad_request(exc):
     return jsonify(ok=False, error=str(exc)), 400
@@ -120,7 +125,7 @@ def _reload_server_settings():
 def _inject():
     try:
         user = auth.current_user()
-    except (db.DatabaseUnavailable, auth.SignInUnavailable):   # the error page itself must still render
+    except (db.DatabaseUnavailable, auth.SignInUnavailable, auth.AccessUnavailable):   # the error page itself must still render
         user = None
     return {'version': VERSION, 'user': user}
 
@@ -179,7 +184,7 @@ def login():
         nxt = url_for('dashboard')
     if auth.current_user() and not auth.current_user()['deny']:
         return redirect(nxt)
-    error, username = None, ''
+    error, username, status = None, '', 401
     if request.method == 'GET' and auth.shared_problems():
         error = auth.SIGNIN_UNAVAILABLE           # say so before anyone types a password
     if request.method == 'POST':
@@ -187,10 +192,10 @@ def login():
         if origin and urlparse(origin).netloc != request.host:     # login CSRF
             return _error(403, 'Not allowed', 'Sign in from the QSYSRadio page.')
         username = request.form.get('username', '').strip()[:200]
-        ok, error = auth.attempt_login(username, request.form.get('password', ''))
+        ok, error, status = auth.attempt_login(username, request.form.get('password', ''))
         if ok:
             return redirect(nxt)
-    return render_template('login.html', error=error, username=username, next=nxt), (401 if error else 200)
+    return render_template('login.html', error=error, username=username, next=nxt), (status if error else 200)
 
 
 @app.get('/logout')

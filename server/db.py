@@ -3,8 +3,9 @@
 QSYSRadio shares a database with the other apps and keeps everything in its
 own schema (PG_APP_SCHEMA, default `qsysradio`). The cross-app `shared`
 schema (PG_SHARED_SCHEMA) sits second on the search_path for the shared
-users / sessions tables; this app never creates or alters anything there
-except shared.app_sessions rows (sign-in). Unqualified table names resolve to
+users / sessions tables; this app never creates or alters anything there,
+it only writes rows: shared.app_sessions (sign-in) and its own one in
+shared.app_registry (app_access.py). Unqualified table names resolve to
 the app schema.
 
 Web requests borrow ONE pooled connection each (app.py: dbconn()); CLI tools
