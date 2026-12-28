@@ -79,7 +79,8 @@ control panel, settings, library, sign-in, syslog). README.md has the design.
 ## PostgreSQL: its own schema, PostgreSQL only
 - Every QSYSRadio table lives in `PG_APP_SCHEMA` (default `qsysradio`).
   `PG_SHARED_SCHEMA` (default `shared`) is 321Theater's and second on the
-  search_path: SELECT `users`, SELECT/INSERT/UPDATE/DELETE `app_sessions` rows,
+  search_path: SELECT `users` and `app_access_check`, SELECT/INSERT/UPDATE/DELETE
+  `app_sessions` rows, SELECT/INSERT/UPDATE this app's own row in `app_registry`,
   and nothing else. Never create, alter or own anything there (no DDL, not even
   "if missing"); `migrate.shared_problems()` only reports what is missing.
 - Web requests use ONE pooled connection each: `dbconn()` in app.py (also
@@ -191,7 +192,11 @@ control panel, settings, library, sign-in, syslog). README.md has the design.
   no websockets, no long-held connections. Escape every server value
   (`esc`, `num`); write lists with `setHTML` (only on change).
 - Permissions are QSYSRadio's own verdict (`auth.current_user()`), re-read
-  from `shared.users` every 5 min, even for sessions made by sister apps.
+  from `shared.users` every 5 min, even for sessions made by sister apps. With
+  `APP_ACCESS_ENFORCE=1` 321Theater's answer (`auth._decide`, at most 30 s old)
+  replaces its access and admin parts; never keep that answer in the session.
+- `server/theater_access.py` is 321Theater's file and `server/app_access.py`
+  the same in every sister app: never edit them here.
 
 ## Config
 Per-machine settings are `.env` keys (documented in `.env.example`), read via

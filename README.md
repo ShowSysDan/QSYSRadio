@@ -1,6 +1,6 @@
 # Q-SYS Radio Automation
 
-Version **2.5.0** · see [CHANGELOG.md](CHANGELOG.md)
+Version **2.7.0** · see [CHANGELOG.md](CHANGELOG.md)
 
 Radio-station automation built on a Q-SYS Core: one script runs every
 station on the Core, each station with two decks, or one for a
@@ -15,9 +15,9 @@ station settings, the library, syslog.
 | Component | State |
 |---|---|
 | `qsys/probe` — discovery script | **0.2.0** — done; section F checks file fingerprints (Crypto.Digest, io seek) on the real Core |
-| `qsys/radio` — deck controller | **2.5.0** — stable; every station on the Core from one script (two players, or one for a background-music zone), each faulted and rebuilt on its own; file analysis on analysis players of its own (nothing on air touched); file fingerprints (off by itself on a Core that cannot make them); standalone or server-linked; all features pass the MockCore suites |
-| `qsys/test` — MockCore simulator | **2.5.0** — offline Core stand-in (any number of players, analysis players, one-player zones, simulated file contents and Crypto.Digest) + a live simulated Core with several stations and zones for demos |
-| `server` — Flask + Postgres | **2.5.0** — stable; own schema, migrate-on-start, play log, control panel (with every station at a glance), shared sign-in, settings by station, per-file figures shared by every station (a file known by its fingerprint once its Core has made one), one sync a second per Core (each station its own transaction), file analysis per Core, syslog; pytest suite against real PostgreSQL |
+| `qsys/radio` — deck controller | **2.7.0** — stable; every station on the Core from one script (two players, or one for a background-music zone), each faulted and rebuilt on its own; file analysis on analysis players of its own (nothing on air touched); file fingerprints (off by itself on a Core that cannot make them); standalone or server-linked; all features pass the MockCore suites |
+| `qsys/test` — MockCore simulator | **2.7.0** — offline Core stand-in (any number of players, analysis players, one-player zones, simulated file contents and Crypto.Digest) + a live simulated Core with several stations and zones for demos |
+| `server` — Flask + Postgres | **2.7.0** — stable; own schema, migrate-on-start, play log, control panel (with every station at a glance), shared sign-in, settings by station, per-file figures shared by every station (a file known by its fingerprint once its Core has made one), one sync a second per Core (each station its own transaction), file analysis per Core, syslog; pytest suite against real PostgreSQL |
 
 ## Architecture
 
@@ -445,6 +445,8 @@ qsys/
 server/
   app.py              routes (pages, web API, Core API)
   auth.py             shared sign-in (shared.users / shared.app_sessions)
+  app_access.py       321Theater's answer to who may use QSYSRadio: observe or enforce
+  theater_access.py   321Theater's own file (sister_app/), copied as it is: replace it, never edit it
   control.py          Core sync (each station its own transaction) + library in parts, commands, status, settings
   cores.py            each Core: boot, version, Lua memory and the leak warning, its analysis players
   core_settings.py    every station setting: label, range, default, help; the layers
@@ -541,7 +543,7 @@ cd QSYSRadio
 cat VERSION
 ```
 
-Expect the version, e.g. `2.5.0`.
+Expect the version, e.g. `2.7.0`.
 
 - If `cat` says `No such file or directory`, the clone has no server: check
   that you cloned `ShowSysDan/QSYSRadio` and are on `main`
@@ -584,6 +586,8 @@ nano .env
 | `SECRET_KEY`, `RADIO_API_TOKEN` | leave empty: install.sh generates them |
 | `WEB_WORKERS`, `WEB_THREADS`, `PG_POOL_MAX_IDLE` | leave commented (4 × 8, 4). A server can open up to WEB_WORKERS × (WEB_THREADS + 2) = 40 PostgreSQL connections; check `SHOW max_connections;` (default 100) covers the sister apps too |
 | `SESSION_COOKIE_SECURE`, `SESSION_COOKIE_DOMAIN` | leave unset unless step 9 says otherwise |
+| `APP_ACCESS_ENFORCE` | leave commented (`0`). `1`: 321Theater decides who gets in, see [Who may use QSYSRadio](#who-may-use-qsysradio) |
+| `APP_URL` | optional: the address people open, e.g. `http://apps.example.org:5410`, shown in 321Theater's Connected Apps |
 | `SYSLOG_*` | optional; easier on the Settings page, see [Syslog](#syslog) |
 | `RADIO_ALLOW_NO_TOKEN` | never on a real station |
 | `ACCESS_LOG` | leave commented. `1` logs every HTTP request to the journal (the Core alone makes one a second) |
@@ -678,12 +682,12 @@ Expect:
 - `Active: active (running)`. `activating (auto-restart)` means it fails and
   retries every 5 s; the journal says why.
 - In the journal: `migrate: schema "qsysradio" at version 0020 (nothing to do)`
-  (install.sh already applied them), `[qsysradio] 2.5.0 starting on port
+  (install.sh already applied them), `[qsysradio] 2.7.0 starting on port
   5410 (4x8)` and gunicorn's `Listening at: http://0.0.0.0:5410`. No
   `sign-in will not work` line.
 - From curl:
   ```
-  {"app":"qsysradio","ok":true,"schema":"qsysradio","schema_expected":20,"schema_version":20,"version":"2.5.0"}
+  {"app":"qsysradio","ok":true,"schema":"qsysradio","schema_expected":20,"schema_version":20,"version":"2.7.0"}
   ```
   An empty line instead means nothing is listening on 5410 (curl `-s` hides
   its own error): the service is not running, and the journal says why.
@@ -745,7 +749,9 @@ role) and an **App User** badge (and **App Admin** if ticked), not
 **Read-only**.
 
 What each flag allows is under [Sign-in](#sign-in). 321Theater's `admin`
-role counts as Is App Admin here.
+role counts as Is App Admin here, until `APP_ACCESS_ENFORCE=1`: then a
+person also needs access to QSYSRadio under **Settings → Connected Apps**
+([Who may use QSYSRadio](#who-may-use-qsysradio)).
 
 - Accounts made with **Add User** start with both flags off, and 321Theater
   currently saves every one of them as read-only, whatever role you picked
@@ -756,9 +762,11 @@ role counts as Is App Admin here.
   buttons are greyed out. It also makes them read-only in 321Theater: there
   is no per-app read-only.
 - Changes reach people already signed in within 5 minutes, or at once when
-  they sign out and in again.
+  they sign out and in again (with `APP_ACCESS_ENFORCE=1`, access and
+  administrator within 30 seconds; read-only still within 5 minutes).
 - Locking an account in 321Theater signs it out everywhere, but QSYSRadio
-  does not check the lock yet. Untick the flags too.
+  checks the lock only with `APP_ACCESS_ENFORCE=1`. Until then, untick the
+  flags too.
 
 ### 8. First sign-in
 
@@ -880,7 +888,7 @@ and the Core one analysis player or more for all of them:
    Settings page (choose it in the header first).
 7. **Check the Core.** In the script's Debug Output (times are UTC):
    ```
-   16:00:01 radio 2.5.0 starting on Core 8 Flex (<design name>)
+   16:00:01 radio 2.7.0 starting on Core 8 Flex (<design name>)
    16:00:01 Main: library: 19 music in media/Audio/Test/Tuning/, 3 imaging in media/Audio/Test/Imaging/, 0 ads in media/Audio/
    16:00:01 Studio2: library: 19 music in media/Audio/Test/Tuning/, …
    16:00:01 Lobby: library: 19 music in media/Audio/Test/Tuning/ (one player: no breaks)
@@ -891,7 +899,7 @@ and the Core one analysis player or more for all of them:
    for the whole Core prints every 30 s.
 8. **Check the server.** Within seconds, next to Transport on the
    dashboard, `· no Core connected (set CFG.SERVER_URL in radio.lua)`
-   becomes `· Main on <design name> · radio.lua 2.5.0`, and under On air "No
+   becomes `· Main on <design name> · radio.lua 2.7.0`, and under On air "No
    Core has connected yet" becomes the playing track (artist – title). The
    header's drop-down lists every station. The journal shows
    `INFO BOOT station=Main ...` and then `PLAY` lines:
@@ -928,7 +936,7 @@ cp -p ~/QSYSRadio/.env ~/qsysradio-env-$(date +%F)
 pg_restore -l ~/qsysradio-$(date +%F).dump | grep -c 'TABLE DATA'
 ```
 
-The last line prints the number of tables (12 in 2.5.0).
+The last line prints the number of tables (12 in 2.7.0).
 
 - `-n qsysradio` is required. The role may not read the rest of the database,
   and a whole-database dump fails with `permission denied`.
@@ -1032,6 +1040,10 @@ Every start (`start.sh`) does three things in order:
   pages. radio.lua changed only its version number: paste it when
   convenient. A station already taken out of its Core's `CFG.STATIONS` is
   archived within seconds of the restart.
+- **To 2.7.0** (321Theater's Connected Apps): the server only, as above (no
+  migration). radio.lua changed only its version number: paste it when
+  convenient. Sign-in stays as it was until you turn the new rule on:
+  [Who may use QSYSRadio](#who-may-use-qsysradio).
 - Re-run `sudo ./install.sh` only when the changelog says so.
 - `.env` is not tracked by git and is kept. If `git pull` refuses because
   files were edited in the clone, `git status` shows them.
@@ -1156,6 +1168,9 @@ sudo journalctl -u qsysradio --since "1 hour ago" --no-pager | tail -n 50
 | "Sign in from the QSYSRadio page." | The reverse proxy must pass the Host header (step 9) |
 | "Your account is read-only.", or a READ-ONLY tag next to your name | In 321Theater, set ROLE to anything but "Read-only — …" (step 7, item 3; **Add User** saves new accounts read-only). Then sign out and in again |
 | "Administrators only." | Tick **Is App Admin** (step 7, item 4), then sign out and in again |
+| "QSYSRadio cannot check your access right now. Reload in a moment." (HTTP 503; journal: `access_unavailable …`) | `APP_ACCESS_ENFORCE=1` and no answer from `shared.app_access_check`: 321Theater is older than 3.110.0 or the grants are missing ([Database access](#database-access)). `APP_ACCESS_ENFORCE=0` and a restart bring the old rule back meanwhile |
+| Journal: `access_not_registered …` | QSYSRadio is not in 321Theater's Connected Apps: same causes; the line lists the grants. `app qsysradio not registered: UndefinedTable` = 321Theater too old, `InsufficientPrivilege` = grants |
+| Journal: `access_refused user=… reason=…` | 321Theater refused them: `no_access` (select them in Connected Apps), `not_app_user` (step 7, item 4), `locked`, `pending`, `must_change_password` |
 
 **Core**
 
@@ -1205,8 +1220,12 @@ database, a `qsysradio` login role with its password, and the schema
 | schema `qsysradio` | owner (or USAGE and CREATE) | its own tables, made and updated by the migrations |
 | `shared.users` | SELECT | sign-in |
 | `shared.app_sessions` | SELECT, INSERT, UPDATE, DELETE | the sessions shared with the other apps |
+| `shared.app_access_check` | SELECT | who may use QSYSRadio (321Theater 3.110.0 and later) |
+| `shared.app_registry` | SELECT, INSERT, UPDATE | QSYSRadio's own row in 321Theater's Connected Apps |
 
-The installer and every service start check this. Anything missing stops the
+The last two are not needed while `APP_ACCESS_ENFORCE` is 0; missing, they
+only give a warning in the journal. The installer and every service start
+check the others. Anything missing stops the
 start with the SQL to run (schema), or leaves the service running without
 sign-in and logs the `GRANT` to run (`shared`): see
 [Troubleshooting](#troubleshooting).
@@ -1228,6 +1247,9 @@ CREATE SCHEMA qsysradio AUTHORIZATION qsysradio;
 GRANT USAGE ON SCHEMA shared TO qsysradio;
 GRANT SELECT ON shared.users TO qsysradio;
 GRANT SELECT, INSERT, UPDATE, DELETE ON shared.app_sessions TO qsysradio;
+-- who may use QSYSRadio (321Theater 3.110.0 and later has these two)
+GRANT SELECT ON shared.app_access_check TO qsysradio;
+GRANT SELECT, INSERT, UPDATE ON shared.app_registry TO qsysradio;
 -- 321Theater's backups dump the whole database: let its role read this schema
 GRANT USAGE ON SCHEMA qsysradio TO showadvance;
 GRANT SELECT ON ALL TABLES IN SCHEMA qsysradio TO showadvance;
@@ -1244,10 +1266,12 @@ Each line answers `CREATE ROLE`, `GRANT`, `CREATE SCHEMA` or
   `permission denied for schema qsysradio` once QSYSRadio has tables. With
   them, its backups include the radio data. Restore QSYSRadio from its own
   dump (Installation, step 11), not from 321Theater's.
-- QSYSRadio needs no `CREATE` on `shared`: it never creates or changes
-  anything there.
+- QSYSRadio needs no `CREATE` on `shared`: it never creates or alters
+  anything there. Give it no write rights on `shared.users` or
+  `shared.app_access`.
 - Simpler, less isolated: use 321Theater's role as `PG_USER`. It owns the
-  database, so none of the above is needed.
+  database, so none of the above is needed (but then the database no longer
+  stops QSYSRadio from changing who has access).
 
 If PostgreSQL runs on another machine, the database server must also accept
 connections from this app server. If 321Theater already connects from this
@@ -1332,7 +1356,8 @@ failure kept to itself, the library in parts, the 1.x Core's requests, the
 cached ads plan, the memory warning (garbage sawing up and down never
 warns), every web write taking the station's lock first, a 14-station sync
 timed), commands,
-sign-in and permissions, settings, the play log, per-file figures shared
+sign-in and permissions (321Theater's access list in both modes),
+settings, the play log, per-file figures shared
 between stations (including two stations uploading at once), file
 fingerprints (a renamed file keeps its figures, the same name and size with
 other content parts, each Core's list), the data
@@ -1505,6 +1530,43 @@ them against `shared.users` every 5 minutes, even for sessions started in
 another app. Someone without access gets "not allowed" here and stays signed
 in elsewhere. Signing out signs out of every app that shares the cookie
 (step 9).
+
+#### Who may use QSYSRadio
+
+321Theater (3.110.0 and later) keeps a list of its apps and, for each, the
+people selected for it. QSYSRadio puts itself in that list at every start
+(key `qsysradio`) and asks `shared.app_access_check` about each person.
+`APP_ACCESS_ENFORCE` in `.env` says what the answer is for:
+
+| `APP_ACCESS_ENFORCE` | Who gets in | Who is an administrator |
+|---|---|---|
+| `0` (default), observe | the table above | the table above |
+| `1`, enforce | App User or App Admin, **and** selected for QSYSRadio, not locked or pending, no temporary password | of those, App Admin |
+
+- Observe changes nothing. The log says who the new rule would refuse
+  (`access_would_refuse user=… reason=…`) or would no longer make an
+  administrator (`access_would_lose_admin`).
+- With enforce on, 321Theater's role `admin` alone no longer gives anything
+  here: those people need App User or App Admin plus access to QSYSRadio.
+  `is_readonly` still makes someone watch-only.
+- With enforce on, an answer counts for at most 30 seconds. Someone refused
+  gets "not allowed" (403) and stays signed in elsewhere. No answer from the
+  database is a 503, never a yes. The Core's endpoints and the health check
+  do not depend on any of this.
+
+To turn it on:
+
+1. Update 321Theater to 3.110.0 or later, and run the two `GRANT`s for
+   `app_access_check` and `app_registry` ([Database access](#database-access)).
+2. Update QSYSRadio and restart. The journal says `access_mode mode=observe`
+   and 321Theater lists it under **Settings → Connected Apps**.
+3. There, select QSYSRadio's users (**Select all shown** takes every App User
+   and App Admin).
+4. Watch the log (`sudo journalctl -u qsysradio -g access_would`) until it
+   names only people who must not get in. Each server worker names a
+   person again every 10 minutes at most, while they use QSYSRadio.
+5. Set `APP_ACCESS_ENFORCE=1` in `.env` and restart. Set it back to `0` and
+   restart to undo.
 
 ## Play log: what played when
 

@@ -5,6 +5,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/). Every change
 ships as its own version: the top section always matches `VERSION`.
 
+## [2.7.0] - 2026-12-28
+
+### Added
+- **321Theater's Connected Apps can decide who uses QSYSRadio** (321Theater
+  3.110.0 and later). QSYSRadio puts itself in that list at every start and
+  asks `shared.app_access_check` about each person, at sign-in and on each
+  request (an answer is kept 30 s in memory). New `.env` keys:
+  - `APP_ACCESS_ENFORCE`: `0` (default) = observe: sign-in and permissions
+    work exactly as before, and the log says who 321Theater would refuse
+    (`access_would_refuse`) or would no longer make an administrator
+    (`access_would_lose_admin`). `1` = enforce: 321Theater's answer replaces
+    the old rule; the role `admin` alone no longer gives anything here,
+    a locked account is refused, no answer is a 503. Read-only accounts stay
+    watch-only in both.
+  - `APP_URL` (optional): the address shown in Connected Apps.
+- Two new grants for QSYSRadio's database role, on `shared.app_access_check`
+  and `shared.app_registry` (README, Database access). Without them, or with
+  an older 321Theater, observe mode only logs a warning.
+
+Redeploy the server: `git pull && sudo systemctl restart qsysradio` (no
+migration). radio.lua changed only its version number: paste it when
+convenient. Turning enforce on: README, Who may use QSYSRadio.
+
 ## [2.6.0] - 2026-12-01
 
 ### Added

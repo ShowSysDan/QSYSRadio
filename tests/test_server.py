@@ -2290,6 +2290,186 @@ def test_sister_app_session_is_checked_not_trusted(app):
     assert sql('SELECT 1 FROM qsr_test_shared.app_sessions WHERE sid = %s', (sid,), fetch=True)   # still signed in elsewhere
 
 
+THEATER_ACCESS = """SET search_path TO qsr_test_shared;
+    ALTER TABLE users ADD is_locked INTEGER DEFAULT 0, ADD is_pending INTEGER DEFAULT 0;
+    CREATE TABLE app_registry (app_key TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT, url TEXT, version TEXT,
+        registered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, last_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE app_access (app_key TEXT REFERENCES app_registry ON DELETE CASCADE, user_id INTEGER REFERENCES users
+        ON DELETE CASCADE, PRIMARY KEY (app_key, user_id));
+    CREATE VIEW app_access_check AS SELECT app_key, user_id, (reason = 'ok')::int AS can_access,
+        (reason = 'ok' AND is_app_admin = 1)::int AS is_admin, reason, must_change_password FROM (
+        SELECT r.app_key, u.id AS user_id, u.is_app_admin, u.must_change_password,
+               CASE WHEN u.is_locked = 1 THEN 'locked' WHEN u.is_pending = 1 THEN 'pending'
+                    WHEN u.is_app_user = 0 AND u.is_app_admin = 0 THEN 'not_app_user'
+                    WHEN a.user_id IS NULL THEN 'no_access' ELSE 'ok' END AS reason
+        FROM app_registry r CROSS JOIN users u LEFT JOIN app_access a ON a.app_key = r.app_key AND a.user_id = u.id) x"""
+
+
+@pytest.fixture
+def theater(app, monkeypatch):
+    """321Theater 3.110's lists in the shared schema. theater(enforce) starts the app's gate again in that mode and
+    returns the lines it logs; a user's page always asks anew (no 30 s)."""
+    from server import auth
+    from server.app import dbconn
+    sql(THEATER_ACCESS)
+    lines = []
+
+    class Lines(logging.Handler):
+        def emit(self, record):
+            lines.append((record.levelname, record.getMessage()))
+    handler = Lines()
+    logs.log.addHandler(handler)
+
+    def start(enforce):
+        monkeypatch.setenv('APP_ACCESS_ENFORCE', enforce)
+        auth.configure(app, dbconn)
+        auth.gate.access._ttl = 0
+        return lines
+    yield start
+    logs.log.removeHandler(handler)
+    sql('DROP VIEW qsr_test_shared.app_access_check; DROP TABLE qsr_test_shared.app_access, qsr_test_shared.app_registry; '
+        'ALTER TABLE qsr_test_shared.users DROP is_locked, DROP is_pending')
+    for name, (role, ro, au, aa, mc) in USERS.items():
+        sql('UPDATE qsr_test_shared.users SET is_readonly = %s, is_app_user = %s, is_app_admin = %s, must_change_password = %s '
+            'WHERE username = %s', (ro, au, aa, mc, name))
+    monkeypatch.delenv('APP_ACCESS_ENFORCE')
+    auth.configure(app, dbconn)
+
+
+def set_user(name, access=None, **flags):
+    for k, v in flags.items():
+        sql(f'UPDATE qsr_test_shared.users SET {k} = %s WHERE username = %s', (v, name))
+    if access is not None:
+        sql("DELETE FROM qsr_test_shared.app_access WHERE user_id = (SELECT id FROM qsr_test_shared.users WHERE username = %s)", (name,))
+        if access:
+            sql("INSERT INTO qsr_test_shared.app_access SELECT 'qsysradio', id FROM qsr_test_shared.users WHERE username = %s", (name,))
+
+
+def sister_session(app, name, **data):
+    """A client signed in by a sister app: a row in app_sessions with its keys only."""
+    from server import auth
+    uid = sql('SELECT id FROM qsr_test_shared.users WHERE username = %s', (name,), fetch=True)[0][0]
+    sid = (name + 'x' * 43)[:43]
+    sql('DELETE FROM qsr_test_shared.app_sessions WHERE sid = %s', (sid,))
+    sql('INSERT INTO qsr_test_shared.app_sessions (sid, user_id, data, expires_at) VALUES (%s, %s, %s, %s)',
+        (sid, uid, json.dumps(dict(data, user_id=uid, username=name)), auth.utcnow() + timedelta(hours=1)))
+    c = app.test_client()
+    c.set_cookie('session', sid)
+    return c, sid
+
+
+def login(app, name, password='pw'):
+    from server import auth
+    auth._attempts.clear()
+    return app.test_client().post('/login', data={'username': name, 'password': password})
+
+
+def test_access_observe_only_logs(app, theater):
+    """APP_ACCESS_ENFORCE=0: the old rule decides; the log says who 321Theater would refuse, once each."""
+    lines = theater('0')
+    assert ('INFO', 'access_mode mode=observe') in lines
+    row = sql("SELECT name, version FROM qsr_test_shared.app_registry WHERE app_key = 'qsysradio'", fetch=True)[0]
+    assert tuple(row) == ('QSYSRadio', config.version())
+    admin, op = signed_in(app, 'admin'), signed_in(app, 'operator')              # nobody is selected yet
+    assert admin.get('/settings').status_code == 200 and op.get('/').status_code == 200
+    assert op.post('/api/v1/control', json={'station': 'S5', 'cmd': 'rescan'}, headers=WEB).status_code == 200
+    assert login(app, 'outsider').status_code == login(app, 'newbie').status_code == 401
+    said = [line for level, line in lines if level == 'WARNING' and line.startswith('access_would')]
+    assert len(said) == 2 and 'user=admin ' in said[0] and 'reason=not_app_user' in said[0]
+    assert 'user=operator ' in said[1] and 'reason=no_access' in said[1]
+
+
+def test_access_enforced(app, theater):
+    """APP_ACCESS_ENFORCE=1: 321Theater's answer replaces the old rule, for access and for administrators."""
+    theater('1')
+    for name in ('operator', 'viewer', 'newbie'):
+        set_user(name, access=True)
+    r = login(app, 'admin')                                                     # role admin only: no longer enough
+    assert r.status_code == 403 and b'does not have access' in r.data
+    assert login(app, 'admin', 'wrong').status_code == 401
+    r = login(app, 'newbie')
+    assert r.status_code == 403 and b'change your password' in r.data
+    c, sid = sister_session(app, 'newbie')
+    assert b'change your password' in c.get('/').data
+    set_user('newbie', must_change_password=0)
+    assert c.get('/').status_code == 200                                        # the old "deny" in the session does not count
+
+    op, viewer = signed_in(app, 'operator'), signed_in(app, 'viewer')
+    page = op.get('/')
+    assert page.status_code == 200 and b'data-is-admin="0"' in page.data and op.get('/settings').status_code == 403
+    set_user('operator', is_app_admin=1)
+    assert op.get('/settings').status_code == 200 and b'data-is-admin="1"' in op.get('/').data
+    body = {'station': 'S5', 'cmd': 'rescan'}
+    assert op.post('/api/v1/control', json=body, headers=WEB).status_code == 200
+    assert viewer.get('/').status_code == 200
+    assert viewer.post('/api/v1/control', json=body, headers=WEB).status_code == 403          # is_readonly still counts
+
+    for change in ({'access': False}, {'access': True, 'is_locked': 1}, {'is_locked': 0, 'is_app_user': 0, 'is_app_admin': 0}):
+        set_user('operator', **change)
+        r = op.get('/')
+        assert r.status_code == 403 and b'does not have access' in r.data and b'data-is-admin="0"' in r.data
+        assert op.get('/api/v1/now').status_code == 403 and op.get('/login').status_code == 200     # no redirect loop
+        assert login(app, 'operator').status_code == 403
+    set_user('operator', is_app_user=1)
+    assert op.get('/').status_code == 200                                       # the session was never cleared
+
+
+def test_access_enforced_for_a_sister_session(app, theater):
+    """What a sister app or the old rule wrote in the session decides nothing, and 321Theater's answer is not kept in it."""
+    theater('1')
+    uid = sql("SELECT id FROM qsr_test_shared.users WHERE username = 'outsider'", fetch=True)[0][0]
+    old = {'uid': uid, 'at': time.time(), 'deny': None, 'name': 'X', 'operate': True, 'admin': True}      # from 2.6.0
+    c, sid = sister_session(app, 'outsider', role='admin', is_app_admin=True, qsysradio=old)
+    assert c.get('/').status_code == 403 and c.get('/api/v1/settings').status_code == 403
+    assert sql('SELECT 1 FROM qsr_test_shared.app_sessions WHERE sid = %s', (sid,), fetch=True)
+    set_user('outsider', access=True, is_app_user=1)
+    c, sid = sister_session(app, 'outsider', qsysradio=dict(old, deny='no', operate=False))
+    assert c.get('/').status_code == 200 and c.get('/settings').status_code == 403
+    assert c.post('/api/v1/control', json={'station': 'S5', 'cmd': 'rescan'}, headers=WEB).status_code == 200
+
+
+def test_access_without_an_answer(app, theater):
+    """The view is gone: 503 and nobody in with enforce on, nothing different in observe mode."""
+    lines = theater('1')
+    set_user('operator', access=True)
+    op = signed_in(app, 'operator')
+    sql('ALTER VIEW qsr_test_shared.app_access_check RENAME TO app_access_hidden')
+    try:
+        assert op.get('/').status_code == op.get('/api/v1/now').status_code == op.get('/login').status_code == 503
+        assert login(app, 'operator').status_code == 503 and login(app, 'operator', 'wrong').status_code == 401
+        assert app.test_client().get('/api/v1/health').status_code == 200 and sync(app).status_code == 200
+        assert [level for level, line in lines if line.startswith('access_unavailable')] == ['ERROR']
+        theater('0')
+        assert op.get('/').status_code == 200 and login(app, 'operator').status_code == 302
+        assert op.post('/api/v1/control', json={'station': 'S5', 'cmd': 'rescan'}, headers=WEB).status_code == 200
+        assert [level for level, line in lines if line.startswith('access_unavailable')] == ['ERROR', 'WARNING']
+    finally:
+        sql('ALTER VIEW qsr_test_shared.app_access_hidden RENAME TO app_access_check')
+
+
+def test_access_is_asked_on_the_requests_connection_before_the_handler(app, theater):
+    """One connection per request, and the question's commit cannot end a transaction of the handler."""
+    from flask import g
+    from server import auth, db as database
+    from server.app import dbconn
+    theater('1')
+    set_user('operator', access=True)
+    op = signed_in(app, 'operator')
+    cookie = op.get_cookie('session').value
+    with app.test_request_context('/', headers={'Cookie': f'session={cookie}'}):
+        out = database._get_pool().out
+        assert auth.current_user()['can_operate']
+        assert database._get_pool().out == out and not g.db.closed
+        with dbconn().cursor() as cur:
+            cur.execute('SHOW statement_timeout')
+            assert cur.fetchone()[0] == '0'                                      # only the question's own limit
+            cur.execute('CREATE TEMP TABLE half_done (x INTEGER)')
+            assert auth.current_user()['can_operate']                            # not asked again
+            dbconn().rollback()
+            cur.execute("SELECT to_regclass('half_done')")
+            assert cur.fetchone()[0] is None
+
+
 def test_session_times_are_utc(app):
     signed_in(app, 'operator')
     row = sql('SELECT last_seen, expires_at FROM qsr_test_shared.app_sessions ORDER BY last_seen DESC LIMIT 1', fetch=True)[0]
